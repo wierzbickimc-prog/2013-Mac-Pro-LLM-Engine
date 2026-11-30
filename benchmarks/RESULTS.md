@@ -388,3 +388,25 @@ Prefill rises 2.8x with no decode change. The cost is compute-buffer VRAM
 on the display card (`06:00.0`, 5.60 GiB at ub1024). Next prefill lever:
 offload each layer's expert ops to the GPU that owns the layer so both
 PCIe links carry uploads.
+
+## Checkpoint: adopted settings combined
+
+Raw data: `results/20261130_152645-combined`; script
+`benchmarks/batch-combined.sh`. Dev build, `GGML_VK_TOPK_MOE_REDUCE=1`,
+`--batch-size 1024 --ubatch-size 1024`, root fixes, 8 threads, three
+repetitions per prompt length, 128 greedy tokens. MTP cases use the
+Q4_0 sidecar at depth 2 with `--spec-draft-n-ubatch 512`.
+
+| Case | Decode 512 | Decode 1536 | Prefill 512 / 1536 | First token 1536 | Accepted 512 / 1536 | Peak VRAM GiB |
+|---|---:|---:|---:|---:|---:|---:|
+| No MTP, 15 banks | 15.29 | 15.44 | 146.8 / 180.4 | 8.5 s | — | 4.73 / 5.60 |
+| MTP, draft on GPU, 13 banks | **18.35** | 15.90 | 138.5 / 169.2 | 9.1 s | 74% / 70% | 4.79 / 5.60 |
+| MTP, draft experts on CPU, 15 banks | 17.93 | 14.69 | 139.1 / 169.7 | 9.1 s | 75% / 65% | 5.23 / 5.59 |
+
+Session start for comparison: 13.6 decode and 63.0 prefill (1,536-token
+prompt, 24.4 s to first token).
+
+MTP gains depend on the workload: +20% decode on the 512-token fixtures
+but only +3% on the 1,536-token fixtures, where acceptance is lower. The
+step 7 result (+19%) used 512-token prompts only. MTP should be judged on
+the real workload (Paul-AI and manufacturing prompts) before adoption.
