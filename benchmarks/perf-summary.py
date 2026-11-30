@@ -14,7 +14,7 @@ for l in lines:
             cur.append((m.group(1), int(m.group(2)), float(m.group(4))))
         elif l.startswith("Total time"):
             cur = None
-last_prompt = max(i for i, b in enumerate(blocks) if any(" n=128 " in op or " n=128" in op.split("k=")[0] for op, _, _ in b))
+last_prompt = max(i for i, b in enumerate(blocks) if any(re.search(r" n=(\d+)", op) and int(re.search(r" n=(\d+)", op).group(1)) > 16 for op, _, _ in b))
 dec = blocks[last_prompt + 1:]
 ops, cnt = collections.Counter(), collections.Counter()
 for b in dec:

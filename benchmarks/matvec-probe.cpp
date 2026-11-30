@@ -76,7 +76,25 @@ std::vector<double> time_graph(ggml_backend_t be, ggml_cgraph * graph, int iters
         if (in) {
             ggml_backend_tensor_set(in, host_in.data(), 0, ggml_nbytes(in));
         }
-        ggml_backend_graph_compute(be, graph);
+        if (getenv("PROBE_SPLIT_TIMING")) {
+            // CPU record+submit vs GPU wait, accumulated over measured iterations
+            static double rec_us = 0, wait_us = 0; static int n = 0;
+            const auto a = clock_type::now();
+            ggml_backend_graph_compute_async(be, graph);
+            const auto b = clock_type::now();
+            ggml_backend_synchronize(be);
+            const auto c = clock_type::now();
+            if (i >= 0) {
+                rec_us += std::chrono::duration<double, std::micro>(b - a).count();
+                wait_us += std::chrono::duration<double, std::micro>(c - b).count();
+                if (++n == iters) {
+                    std::cerr << "split: record+submit " << rec_us / n << " us, gpu wait " << wait_us / n << " us\n";
+                    rec_us = wait_us = 0; n = 0;
+                }
+            }
+        } else {
+            ggml_backend_graph_compute(be, graph);
+        }
         if (out) {
             ggml_backend_tensor_get(out, host_out.data(), 0, ggml_nbytes(out));
         } else {
@@ -215,6 +233,14 @@ int main(int argc, char ** argv) {
         bench_handoff(be.get(), n);
     }
     bench_handoff(be.get(), 100, true);
+    if (const char * loop = getenv("PROBE_LOOP_SECONDS")) {
+        // repeat the 100-op chained graph, for sampling profilers
+        const auto end = clock_type::now() + std::chrono::duration<double>(std::atof(loop));
+        while (clock_type::now() < end) {
+            bench_handoff(be.get(), 100);
+        }
+        return 0;
+    }
     if (getenv("PROBE_HANDOFF_ONLY")) {
         return 0;
     }

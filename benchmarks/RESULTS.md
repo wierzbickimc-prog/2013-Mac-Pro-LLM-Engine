@@ -410,3 +410,52 @@ MTP gains depend on the workload: +20% decode on the 512-token fixtures
 but only +3% on the 1,536-token fixtures, where acceptance is lower. The
 step 7 result (+19%) used 512-token prompts only. MTP should be judged on
 the real workload (Paul-AI and manufacturing prompts) before adoption.
+
+## Step 5: where per-op GPU cost comes from
+
+`benchmarks/vk-dispatch.cpp` records 1,000 tiny compute dispatches in one
+command buffer and times them with GPU timestamps on Tahiti (RADV, single
+graphics+compute queue family):
+
+| Shader | No barrier | Compute barrier | ggml full barrier |
+|---|---:|---:|---:|
+| Own 2,048-float scale (512 threads x 1) | 0.98 µs | 3.19 µs | 3.25 µs |
+| ggml `scale_f32` SPIR-V (128 threads x 4, fastdiv indexing) | 0.18 µs | **15.25 µs** | 15.24 µs |
+| ggml scale, no fastdiv | — | 5.69 µs | — |
+| ggml scale, 512 threads x 1 | — | 5.50 µs | — |
+| ggml scale, both | — | 3.34 µs | — |
+
+Descriptor set per dispatch and 128-byte push constants cost nothing
+measurable. A compute-only barrier (`GGML_VK_LEAN_BARRIER`, in the dev
+tree) did not change per-op time. The ~15 µs per dependent op is the
+latency of ggml's own elementwise shaders: each thread runs 4 serial
+iterations of fastdiv index math, load and store (loads cannot move
+above stores because source and destination may alias). The hardware
+floor for a dependent dispatch is ~3.2 µs.
+
+CPU side, measured with `benchmarks/sampler.c` (unprivileged
+`LD_PRELOAD` SIGPROF sampler) on the probe: ~6 µs per node to record and
+submit; fusion pattern checks alone cost ~1.3 µs per node
+(`GGML_VK_DISABLE_FUSION`).
+
+### Elementwise shaders at 512 threads x 1 iteration
+
+`patches/0004`: `scale`, `contig_copy` (128 x 4) and `add`, `add1`,
+`sub`, `mul`, `div`, `multi_add` (256 x 2) now run 512 threads x 1
+iteration; dispatch geometry is unchanged. `test-backend-ops` pass
+counts for ADD, SUB, MUL, DIV, SCALE, CPY, CONT, DUP, RMS_NORM, ADD_ID,
+CONCAT match the previous build exactly with no failures (one ADD_ID
+case asserts on `maxComputeWorkGroupCount` in both builds).
+
+Raw data: `results/20261130_162138-step5-elementwise`; same server
+binary, previous shaders via `LD_LIBRARY_PATH`. Adopted settings
+(TOPK reduce, ubatch 1024, static15), 128 tokens, three repetitions.
+
+| | Decode 512 | Decode 1536 | ADD µs | MUL µs | GPU ms/token |
+|---|---:|---:|---:|---:|---:|
+| Before | 15.39 | 15.36 | 11.4 | 17.1 | 39.6 |
+| After | 15.68 | 15.56 | 7.6 | 10.9 | 37.1 |
+
+Greedy outputs now differ (first divergence at tokens 3–51): the fused
+add + RMS-norm partial sums reduce across 8 subgroups instead of 4, which
+changes rounding. A KLD check is pending before adoption.

@@ -1,0 +1,292 @@
+From a44d11ed110b7c031bf9cd5522c5a1a4ff0f720c Mon Sep 17 00:00:00 2001
+From: tahiti <tahiti@localhost>
+Date: Mon, 30 Nov 2026 16:26:42 -0500
+Subject: [PATCH] vulkan: lean barrier option; elementwise shaders 512 threads
+ x 1 iteration
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  3 ++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 28 +++++++++++++++++++
+ ggml/src/ggml-vulkan/vulkan-shaders/add.comp  |  4 +--
+ ggml/src/ggml-vulkan/vulkan-shaders/add1.comp |  4 +--
+ .../vulkan-shaders/contig_copy.comp           |  4 +--
+ ggml/src/ggml-vulkan/vulkan-shaders/div.comp  |  4 +--
+ ggml/src/ggml-vulkan/vulkan-shaders/mul.comp  |  4 +--
+ .../ggml-vulkan/vulkan-shaders/multi_add.comp |  4 +--
+ .../src/ggml-vulkan/vulkan-shaders/scale.comp |  4 +--
+ ggml/src/ggml-vulkan/vulkan-shaders/sub.comp  |  4 +--
+ 10 files changed, 47 insertions(+), 16 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 0700c25..96cf11c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1219,6 +1219,9 @@ struct vk_context_struct {
+     std::vector<std::string> debug_labels;
+ 
+     vk_command_pool * p {};
++
++    // true when a transfer command may be pending since the last barrier
++    bool transfer_dirty = true;
+ };
+ 
+ typedef std::shared_ptr<vk_context_struct> vk_context;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index ee52bba..2e01ac3 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1164,6 +1164,22 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
+         ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
+     }
+ 
++    // GGML_VK_LEAN_BARRIER: compute-only barrier when no transfer command was recorded since the last barrier
++    static const bool lean_barrier = getenv("GGML_VK_LEAN_BARRIER") != nullptr;
++    if (lean_barrier && !transfer_queue && !subctx->transfer_dirty) {
++        const vk::AccessFlags shader_rw = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
++        subctx->s->buffer->buf.pipelineBarrier(
++            vk::PipelineStageFlagBits::eComputeShader,
++            vk::PipelineStageFlagBits::eComputeShader,
++            {},
++            { { shader_rw, shader_rw } },
++            {},
++            {}
++        );
++        return;
++    }
++    subctx->transfer_dirty = false;
++
+     subctx->s->buffer->buf.pipelineBarrier(
+         subctx->p->q->stage_flags,
+         subctx->p->q->stage_flags,
+@@ -1177,6 +1193,13 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
+     );
+ }
+ 
++// Full barrier before a transfer command; later barriers stay full until the next one.
++static void ggml_vk_begin_transfer(vk_context& subctx) {
++    subctx->transfer_dirty = true;
++    ggml_vk_sync_buffers(nullptr, subctx);
++    subctx->transfer_dirty = true;
++}
++
+ static void ggml_vk_reset_event(vk_context& ctx, vk::Event& event) {
+     VK_LOG_DEBUG("ggml_vk_set_event()");
+ 
+@@ -6611,6 +6634,7 @@ void ggml_vk_ctx_begin(vk_device& device, vk_context& subctx) {
+ 
+     subctx->seqs.push_back({ ggml_vk_begin_submission(device, *subctx->p) });
+     subctx->s = subctx->seqs[subctx->seqs.size() - 1].data();
++    subctx->transfer_dirty = true;
+ 
+     if (vk_instance.debug_utils_support) {
+         // outermost region, one per command buffer, so the gaps between submits stand out
+@@ -8664,6 +8688,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+             if (y_needs_k_padding) {
+                 GGML_ASSERT(y_sz % 4 == 0);
+                 // Zero B padding because clamping only A can produce 0 * Inf or NaN.
++                ggml_vk_begin_transfer(subctx);
+                 subctx->s->buffer->buf.fillBuffer(d_Y->buffer, 0, y_sz, 0);
+                 ggml_vk_sync_buffers(ctx, subctx);
+                 const ggml_tensor y_staged_dst = make_y_staged_dst();
+@@ -13686,6 +13711,7 @@ void ggml_vk_conv_3d(ggml_backend_vk_context * ctx, vk_context & subctx, const g
+     if (ggml_is_empty(src0)) {
+         const vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+         const size_t size = ggml_nbytes(dst);
++        ggml_vk_begin_transfer(subctx);
+         subctx->s->buffer->buf.fillBuffer(dst_buf.buffer->buffer, dst_buf.offset + dst_buf.size - size, size, 0);
+         return;
+     }
+@@ -14991,6 +15017,7 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
+             }
+         }
+ 
++        ggml_vk_begin_transfer(cpy_ctx);
+         cpy_ctx->s->buffer->buf.copyBuffer(ctx->sync_staging->buffer, buf->buffer, slices);
+ 
+         if (size == stride_data) {
+@@ -15047,6 +15074,7 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
+             }
+         }
+ 
++        ggml_vk_begin_transfer(compute_ctx);
+         compute_ctx->s->buffer->buf.copyBuffer(buf->buffer, ctx->sync_staging->buffer, slices);
+ 
+         if (size == stride_data) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/add.comp b/ggml/src/ggml-vulkan/vulkan-shaders/add.comp
+index 2d93792..268a2cf 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/add.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/add.comp
+@@ -9,7 +9,7 @@
+ #include "types.glsl"
+ #include "generic_binary_head.glsl"
+ 
+-const uint num_threads = 256;
++const uint num_threads = 512;
+ 
+ layout (binding = 3, std430) buffer PartialBuf {float partial_sums[];};
+ 
+@@ -25,7 +25,7 @@ void main() {
+     uint orig_idx = idx;
+ 
+     // num_threads * num_iter must equal 512, to match the wg_denoms and get_idx calculation
+-    const uint num_iter = 2;
++    const uint num_iter = 1;
+ 
+     FLOAT_TYPE sum_sq = 0;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/add1.comp b/ggml/src/ggml-vulkan/vulkan-shaders/add1.comp
+index db60725..10fd24d 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/add1.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/add1.comp
+@@ -5,14 +5,14 @@
+ #include "types.glsl"
+ #include "generic_binary_head.glsl"
+ 
+-const uint num_threads = 256;
++const uint num_threads = 512;
+ 
+ layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
+ 
+ void main() {
+     uint idx = get_idx();
+ 
+-    const uint num_iter = 2;
++    const uint num_iter = 1;
+ 
+     [[unroll]] for (uint i = 0; i < num_iter; ++i) {
+         if (idx >= p.ne) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/contig_copy.comp b/ggml/src/ggml-vulkan/vulkan-shaders/contig_copy.comp
+index b3b182f..bfe1941 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/contig_copy.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/contig_copy.comp
+@@ -5,7 +5,7 @@
+ 
+ #extension GL_EXT_control_flow_attributes : require
+ 
+-const uint num_threads = 128;
++const uint num_threads = 512;
+ 
+ layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
+ 
+@@ -13,7 +13,7 @@ void main() {
+     uint idx = get_idx();
+ 
+     // num_threads * num_iter must equal 512, to match the wg_denoms and get_idx calculation
+-    const uint num_iter = 4;
++    const uint num_iter = 1;
+ 
+     // fast path for when all four iterations are in-bounds
+     if (idx + (num_iter-1)*num_threads < p.ne) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/div.comp b/ggml/src/ggml-vulkan/vulkan-shaders/div.comp
+index 781f200..dd3e71e 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/div.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/div.comp
+@@ -3,7 +3,7 @@
+ #include "types.glsl"
+ #include "generic_binary_head.glsl"
+ 
+-const uint num_threads = 256;
++const uint num_threads = 512;
+ 
+ layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
+ 
+@@ -11,7 +11,7 @@ void main() {
+     uint idx = get_idx();
+ 
+     // num_threads * num_iter must equal 512, to match the wg_denoms and get_idx calculation
+-    const uint num_iter = 2;
++    const uint num_iter = 1;
+ 
+     [[unroll]] for (uint i = 0; i < num_iter; ++i) {
+         if (idx >= p.ne) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul.comp
+index eca78e3..3d2e3ba 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul.comp
+@@ -3,7 +3,7 @@
+ #include "types.glsl"
+ #include "generic_binary_head.glsl"
+ 
+-const uint num_threads = 256;
++const uint num_threads = 512;
+ 
+ layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
+ 
+@@ -11,7 +11,7 @@ void main() {
+     uint idx = get_idx();
+ 
+     // num_threads * num_iter must equal 512, to match the wg_denoms and get_idx calculation
+-    const uint num_iter = 2;
++    const uint num_iter = 1;
+ 
+     [[unroll]] for (uint i = 0; i < num_iter; ++i) {
+         if (idx >= p.ne) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/multi_add.comp b/ggml/src/ggml-vulkan/vulkan-shaders/multi_add.comp
+index 26d194e..e755d2c 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/multi_add.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/multi_add.comp
+@@ -132,7 +132,7 @@ uint get_idx() {
+     return gl_GlobalInvocationID.z * 262144 + gl_GlobalInvocationID.y * 512 + gl_GlobalInvocationID.x;
+ }
+ 
+-const uint num_threads = 256;
++const uint num_threads = 512;
+ 
+ layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
+ 
+@@ -148,7 +148,7 @@ void main() {
+     uint ne = p.ne20 * p.ne21 * p.ne22 * p.ne23;
+ 
+     // num_threads * num_iter must equal 512, to match the wg_denoms and get_idx calculation
+-    const uint num_iter = 2;
++    const uint num_iter = 1;
+ 
+     FLOAT_TYPE sum_sq = 0;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/scale.comp b/ggml/src/ggml-vulkan/vulkan-shaders/scale.comp
+index 0313f2f..aadbf1d 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/scale.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/scale.comp
+@@ -3,7 +3,7 @@
+ #include "types.glsl"
+ #include "generic_unary_head.glsl"
+ 
+-const uint num_threads = 128;
++const uint num_threads = 512;
+ 
+ layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
+ 
+@@ -11,7 +11,7 @@ void main() {
+     uint idx = get_idx();
+ 
+     // num_threads * num_iter must equal 512, to match the wg_denoms and get_idx calculation
+-    const uint num_iter = 4;
++    const uint num_iter = 1;
+ 
+     [[unroll]] for (uint i = 0; i < num_iter; ++i) {
+         if (idx >= p.ne) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/sub.comp b/ggml/src/ggml-vulkan/vulkan-shaders/sub.comp
+index ebecb2c..084637e 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/sub.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/sub.comp
+@@ -5,7 +5,7 @@
+ #include "types.glsl"
+ #include "generic_binary_head.glsl"
+ 
+-const uint num_threads = 256;
++const uint num_threads = 512;
+ 
+ layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
+ 
+@@ -13,7 +13,7 @@ void main() {
+     uint idx = get_idx();
+ 
+     // num_threads * num_iter must equal 512, to match the wg_denoms and get_idx calculation
+-    const uint num_iter = 2;
++    const uint num_iter = 1;
+ 
+     [[unroll]] for (uint i = 0; i < num_iter; ++i) {
+         if (idx >= p.ne) {
+-- 
+2.43.0
+
