@@ -50,5 +50,5 @@ python3 benchmarks/engine.py --server "${SERVER:-build/tahiti/bin/llama-server}"
   --warmup-decode "${WARMUP_DECODE:-24}" --repetitions "${REPETITIONS:-2}" -- \
   "${placement[@]}" "${cache[@]}" --flash-attn off --spec-type "${SPEC_TYPE:-none}" \
   --threads "$cpu_threads" --threads-batch "$cpu_threads" \
-  --batch-size 512 --ubatch-size "${UBATCH:-$ubatch}" --cache-ram 0 --ctx-checkpoints 0 \
+  --batch-size "${BATCH:-512}" --ubatch-size "${UBATCH:-$ubatch}" --cache-ram 0 --ctx-checkpoints 0 \
   --load-mode "${LOAD_MODE:-mmap}" "${extra[@]}"

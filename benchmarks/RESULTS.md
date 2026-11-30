@@ -362,3 +362,29 @@ because offloaded prompt batches then upload weights from pageable
 memory. Keep the default. This also explains the step 0 upload
 asymmetry: the pinned buffer belongs to logical Vulkan0, so only that
 device gets the fast DMA path.
+
+## Step 4: prefill microbatch (adopted: 1024)
+
+With weights in a host buffer, `ggml_backend_sched` offloads each
+prompt-batch op to the first backend that accepts it (`b = 0..`), so all
+CPU-bank expert work during prefill runs on logical Vulkan0, which
+re-uploads the 25 CPU-resident banks (~10.8 GB) from its own pinned
+buffer every microbatch. The slow staged path to the second card is not
+involved. A per-device host buffer patch would therefore not help
+prefill; a larger microbatch amortizes the upload instead.
+
+Raw data: `results/20261130_152111-step4-ubatch`. Dev build with
+`GGML_VK_TOPK_MOE_REDUCE=1`, static15, 1,536-token prompt, 64 tokens,
+three repetitions. ub1024 also sets `--batch-size 1024`.
+
+| Microbatch | Prefill tok/s | First token | Decode tok/s | Peak VRAM GiB |
+|---:|---:|---:|---:|---:|
+| 128 | 63.7 | 24.1 s | 14.70 | 4.56 / 5.28 |
+| 256 | 100.5 | 15.3 s | 15.11 | 4.57 / 5.33 |
+| 512 | 149.4 | 10.3 s | 14.94 | 4.59 / 5.42 |
+| **1024** | **179.8** | **8.5 s** | 15.05 | 4.73 / 5.60 |
+
+Prefill rises 2.8x with no decode change. The cost is compute-buffer VRAM
+on the display card (`06:00.0`, 5.60 GiB at ub1024). Next prefill lever:
+offload each layer's expert ops to the GPU that owns the layer so both
+PCIe links carry uploads.
