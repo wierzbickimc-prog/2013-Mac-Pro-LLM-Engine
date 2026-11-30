@@ -166,3 +166,26 @@ logging). Streaming the 2.1 GB of dense weights accounts for ~9 ms.
 
 TOPK_MOE at 125 µs per layer is a kernel target; the many 10–25 µs tiny
 ops point to dispatch cost and fusion. Full table: `summary.txt`.
+
+## Step 1: after root fixes (GPU DPM `high`, ACPI GPE 16 masked)
+
+Raw data: `results/20261130_130840-step1-after`. Same protocol as above.
+
+| Threads and placement | Before decode | After decode (range) |
+|---|---:|---:|
+| 8, unpinned | 12.19 | **14.54** (14.18–14.58) |
+| 8, off CPU 0 | 13.79 | 14.13 (13.77–14.31) |
+| 14, CPUs 2–15 | 12.51 | 12.84 |
+
+Prefill 65.3 tok/s in all three. Masking GPE 16 frees CPU 0 and is the
+main gain; the 8-thread unpinned setup is now best. Forcing DPM `high`
+did not change per-op GPU cost (chained tiny op still ~19 µs, TOPK_MOE
+still 124 µs) but raised the second card's Q8_0 matvec from 154 to
+172 GB/s. GPU temperature reached 69 °C. Both settings reset on reboot:
+
+    echo high | sudo tee /sys/class/drm/card{1,2}/device/power_dpm_force_performance_level
+    echo disable | sudo tee /sys/firmware/acpi/interrupts/gpe16
+
+Conclusion: GPU dispatch overhead is intrinsic to RADV on SI, not
+clock-driven. Fewer dispatches (fusion) and a faster TOPK_MOE kernel
+are the GPU-side levers; they move to step 5.
