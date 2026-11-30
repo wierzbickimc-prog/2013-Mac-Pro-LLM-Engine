@@ -1,0 +1,5 @@
+ffn_(gate|up|down)_exps\.weight=q4_k
+ffn_gate_inp(_shexp)?\.weight=f32
+ssm_(alpha|beta)\.weight=q8_0
+(attn_qkv|attn_gate|ssm_out|attn_q|attn_k|attn_v|attn_output)\.weight=q6_k
+ffn_(gate|up|down)_shexp\.weight=q6_k

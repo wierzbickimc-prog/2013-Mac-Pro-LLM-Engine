@@ -26,8 +26,9 @@ case "$1" in
   cache2-cpu) cache=(--moe-cache-mib 2048 --moe-cache-cpu-share 0.95) ;;
   cache4-cpu) cache=(--moe-cache-mib 4096 --moe-cache-cpu-share 0.95) ;;
   cache2-upload) cache=(--moe-cache-mib 2048 --moe-cache-cpu-share 0.0) ;;
-  static8|static14|static15)
+  static8|static14|static15|banks)
     case "$1" in
+      banks) banks="${BANKS:?set BANKS to a regex alternation of layer ids}" ;;
       static8) banks='5|10|14|18|22|27|31|36' ;;
       static14) banks='2|5|7|10|12|14|16|18|22|24|27|29|31|34' ;;
       static15) banks='2|5|7|10|12|14|16|18|22|24|27|29|31|34|36' ;;
@@ -42,11 +43,11 @@ cpu_threads="${THREADS:-8}"
 read -r -a prompts <<< "${PROMPTS:-512 1536}"
 read -r -a extra <<< "${EXTRA_FLAGS:-}"
 python3 benchmarks/engine.py --server "${SERVER:-build/tahiti/bin/llama-server}" \
-  --model models/Qwen3.6-35B-A3B-Q4_K_M.gguf \
-  --model-sha256 f4ffe03c9139e6a905a5d346f77d9fabdd179367c3280dfd005d1e75ca5ed8c8 \
+  --model "${MODEL:-models/Qwen3.6-35B-A3B-Q4_K_M.gguf}" \
+  --model-sha256 "${MODEL_SHA256:-f4ffe03c9139e6a905a5d346f77d9fabdd179367c3280dfd005d1e75ca5ed8c8}" \
   --out "$output" --context "${CONTEXT:-4096}" --prompts "${prompts[@]}" --decode "${DECODE:-48}" \
   --warmup-decode "${WARMUP_DECODE:-24}" --repetitions "${REPETITIONS:-2}" -- \
-  "${placement[@]}" "${cache[@]}" --flash-attn off --spec-type none \
+  "${placement[@]}" "${cache[@]}" --flash-attn off --spec-type "${SPEC_TYPE:-none}" \
   --threads "$cpu_threads" --threads-batch "$cpu_threads" \
   --batch-size 512 --ubatch-size "${UBATCH:-$ubatch}" --cache-ram 0 --ctx-checkpoints 0 \
   --load-mode "${LOAD_MODE:-mmap}" "${extra[@]}"

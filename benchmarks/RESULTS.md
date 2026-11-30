@@ -189,3 +189,38 @@ still 124 µs) but raised the second card's Q8_0 matvec from 154 to
 Conclusion: GPU dispatch overhead is intrinsic to RADV on SI, not
 clock-driven. Fewer dispatches (fusion) and a faster TOPK_MOE kernel
 are the GPU-side levers; they move to step 5.
+
+## Step 2: re-quantize the non-expert weights (rejected)
+
+Raw data: `results/20261130_133129-step2-dense-requant`. Variants made by
+`benchmarks/requant-dense.sh` from the original Q4_K_M with
+`configs/dense-{q6_k,q5_k}.tensor-types`; `benchmarks/verify-requant.py`
+confirmed the 17.23 GiB of unchanged tensors (all experts, embeddings,
+router, DeltaNet alpha/beta) are byte-identical. Non-expert bytes went
+from 1,939 MiB to 1,497 MiB (Q6_K) and 1,319 MiB (Q5_K); the output head
+is Q6_K in both. Speed: 512-token prompt, 128 tokens, 3 repetitions, 8
+unpinned threads, root fixes active. Quality: `benchmarks/kld.sh`,
+wikitext-2 test, 32 chunks of 512, static15 placement, original model
+logits as reference.
+
+| Model | Banks | Decode tok/s | Prefill tok/s | Peak VRAM GiB | Mean KLD | Same top |
+|---|---:|---:|---:|---:|---:|---:|
+| Original (dense Q8_0) | 15 | **14.46** | 62.8 | 4.56 / 5.28 | ref (PPL 5.50) | ref |
+| Dense Q6_K | 15 | 14.23 | 61.1 | 4.39 / 5.02 | 0.0085 | 96.0% |
+| Dense Q5_K | 15 | 13.84 | 62.8 | 4.30 / 4.94 | 0.0162 | 94.3% |
+| Dense Q6_K | 17 | 14.31 | 63.6 | 4.82 / 5.44 | — | — |
+| Dense Q5_K | 17 | 14.13 | 65.3 | 4.72 / 5.36 | — | — |
+
+Peak VRAM is by PCI device `02:00.0` / `06:00.0`; `06:00.0` drives the
+display and starts at ~1.0 GiB, so its 15-bank peak exceeds the
+5.25 GiB cap from the handover. Bank 17 adds layer 19 (first card) and
+39 (second card).
+
+Smaller dense weights decode slower: Q5_K/Q6_K unpacking costs more than
+the bandwidth saved on Tahiti, which has no integer dot product. Extra
+banks did not recover it. Keep the Q8_0 non-expert weights.
+
+The CPU-expert "noise floor" KLD run measured exactly zero: during
+batched prompt evaluation the CPU experts are uploaded and run on the
+GPU in both placements, so it compares identical arithmetic. A real
+CPU-vs-GPU expert noise floor needs decode-mode logits.
