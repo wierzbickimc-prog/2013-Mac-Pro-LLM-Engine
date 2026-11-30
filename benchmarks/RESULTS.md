@@ -224,3 +224,39 @@ The CPU-expert "noise floor" KLD run measured exactly zero: during
 batched prompt evaluation the CPU experts are uploaded and run on the
 GPU in both placements, so it compares identical arithmetic. A real
 CPU-vs-GPU expert noise floor needs decode-mode logits.
+
+## Step 7 (run early on request): native MTP
+
+Raw data: `results/20261130_141730-step7-mtp`; script
+`benchmarks/batch-step7-mtp.sh`. Main model: original Q4_K_M. Draft:
+`mtp-Qwen3.6-35B-A3B-Q4_0.gguf` from ggml-org/Qwen3.6-35B-A3B-GGUF
+(SHA-256 `44464ffa...c9f1`), `--spec-type draft-mtp -md <sidecar>`.
+Same protocol as step 2: 512-token prompts, 128 greedy tokens, three
+repetitions, 8 unpinned threads, root fixes active, baseline build
+`3e23348`. "13 banks" drops layers 2 and 18 from the first card to make
+room for the draft layer there (`-devd Vulkan0 -ngld all`).
+
+| Case | Banks | Draft depth | Decode tok/s (median, range) | Accepted drafts | Peak VRAM GiB |
+|---|---:|---:|---:|---:|---:|
+| No MTP | 15 | — | 14.62 (14.54–14.71) | — | 4.56 / 5.31 |
+| No MTP | 13 | — | 14.44 (14.12–14.68) | — | 3.72 / 5.29 |
+| MTP, draft on GPU | 13 | 1 | 16.67 (16.02–17.30) | 83% | 4.48 / 5.30 |
+| MTP, draft on GPU | 13 | 2 | **17.46** (17.06–20.25) | 74% | 4.49 / 5.29 |
+| MTP, draft on GPU | 13 | 3 | 15.95 (15.71–19.41) | 63% | 4.49 / 5.29 |
+| MTP, draft experts on CPU | 15 | 2 | 17.13 (16.66–18.29) | 74% | 5.02 / 5.30 |
+
+MTP at depth 2 gives +19% decode over the best same-protocol baseline
+(17.46 vs 14.62). Prefill drops ~4% (60–62 vs 62–64 tok/s). The upper end
+of each range is the prompt with the most repetitive continuation;
+acceptance is prompt-dependent. Depth 3 loses: the third draft token is
+accepted too rarely to pay for the larger verification batch.
+
+Greedy output: the two non-MTP baselines already differ from each other
+(first divergence at tokens 22, 51 and 23 of the three prompts), so
+placement alone flips near-ties. Every MTP run matches one of the two
+baselines up to those positions, with later first divergences at tokens
+35 and 82 on one prompt. Batched verification uses different kernels
+from single-token decode, so this is consistent with numerical near-ties
+rather than an MTP bug, but it is not proof; a logit-level check is
+still open. Sampling with penalties and DeltaNet state rollback over
+long generations are untested.
