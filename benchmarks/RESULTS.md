@@ -336,3 +336,29 @@ same file without MTP, and +23% / +14% over the service as configured,
 but costs 8% / 18% prefill. Dropping `RADV_DEBUG=syncshaders` alone is
 worth ~4% decode with identical output. Any service change is for the
 user to decide.
+
+## Step 3: huge pages for host expert weights (rejected)
+
+With `--load-mode none`, llama.cpp stores CPU-side weights in the first
+GPU device's Vulkan host (pinned) buffer, not in `malloc` memory, so
+transparent huge pages cannot apply. `--no-host` moves them to plain
+`ggml_aligned_malloc` memory; `patches/0003-ggml-hugepages-cpu-buffers.patch`
+adds opt-in `GGML_HUGEPAGES=1`, which 2 MiB-aligns large CPU buffers and
+calls `madvise(MADV_HUGEPAGE)`. `benchmarks/check-thp.sh` confirmed
+10.8 GiB of 11.0 GiB server RSS in huge pages with no fallbacks.
+
+Raw data: `results/20261130_150637-step3-hugepages`. Dev build with
+`GGML_VK_TOPK_MOE_REDUCE=1`, static15, 512-token prompt, 128 tokens,
+three repetitions.
+
+| Host weight memory | Decode tok/s (range) | Prefill tok/s |
+|---|---:|---:|
+| Vulkan pinned host buffer (default) | 15.26 (15.25–15.46) | **65.6** |
+| `--no-host`, 4 KiB pages | 15.27 (14.94–15.28) | 39.8 |
+| `--no-host`, 2 MiB pages | 14.71 (14.55–14.76) | 39.3 |
+
+Decode is not TLB-bound. Leaving the pinned buffer costs 40% prefill
+because offloaded prompt batches then upload weights from pageable
+memory. Keep the default. This also explains the step 0 upload
+asymmetry: the pinned buffer belongs to logical Vulkan0, so only that
+device gets the fast DMA path.

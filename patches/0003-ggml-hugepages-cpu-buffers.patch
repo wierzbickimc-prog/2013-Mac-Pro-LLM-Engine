@@ -1,0 +1,44 @@
+From c8f93fbc38c58921e54b58c8ee694d8bf6dac08b Mon Sep 17 00:00:00 2001
+From: tahiti <tahiti@localhost>
+Date: Mon, 30 Nov 2026 15:06:01 -0500
+Subject: [PATCH] ggml: optional transparent huge pages for large CPU buffers
+ (GGML_HUGEPAGES)
+
+---
+ ggml/src/ggml.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 6a0835b..a308720 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -342,6 +342,10 @@ void ggml_log_callback_default(enum ggml_log_level level, const char * text, voi
+ #endif
+ #endif
+ 
++#if defined(__linux__)
++#include <sys/mman.h>
++#endif
++
+ void * ggml_aligned_malloc(size_t size) {
+ #if defined(__s390x__)
+     const int alignment = 256;
+@@ -378,6 +382,15 @@ void * ggml_aligned_malloc(size_t size) {
+             result = EFAULT;
+             break;
+     }
++  #elif defined(__linux__)
++    // GGML_HUGEPAGES: align large buffers to 2 MiB and request transparent huge pages
++    const bool use_thp = getenv("GGML_HUGEPAGES") != NULL;
++    const size_t thp_size = 2u << 20;
++    const bool thp = use_thp && size >= 32 * thp_size;
++    int result = posix_memalign(&aligned_memory, thp ? thp_size : (size_t) alignment, size);
++    if (result == 0 && thp && madvise(aligned_memory, size, MADV_HUGEPAGE) != 0) {
++        GGML_LOG_WARN("%s: madvise(MADV_HUGEPAGE) failed for %6.2f MB\n", __func__, size/(1024.0*1024.0));
++    }
+   #else
+     int result = posix_memalign(&aligned_memory, alignment, size);
+   #endif
+-- 
+2.43.0
+
