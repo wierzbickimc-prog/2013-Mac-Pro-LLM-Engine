@@ -40,7 +40,8 @@ esac
 
 cpu_threads="${THREADS:-8}"
 read -r -a prompts <<< "${PROMPTS:-512 1536}"
-python3 benchmarks/engine.py --server build/tahiti/bin/llama-server \
+read -r -a extra <<< "${EXTRA_FLAGS:-}"
+python3 benchmarks/engine.py --server "${SERVER:-build/tahiti/bin/llama-server}" \
   --model models/Qwen3.6-35B-A3B-Q4_K_M.gguf \
   --model-sha256 f4ffe03c9139e6a905a5d346f77d9fabdd179367c3280dfd005d1e75ca5ed8c8 \
   --out "$output" --context "${CONTEXT:-4096}" --prompts "${prompts[@]}" --decode "${DECODE:-48}" \
@@ -48,4 +49,4 @@ python3 benchmarks/engine.py --server build/tahiti/bin/llama-server \
   "${placement[@]}" "${cache[@]}" --flash-attn off --spec-type none \
   --threads "$cpu_threads" --threads-batch "$cpu_threads" \
   --batch-size 512 --ubatch-size "${UBATCH:-$ubatch}" --cache-ram 0 --ctx-checkpoints 0 \
-  --load-mode "${LOAD_MODE:-mmap}"
+  --load-mode "${LOAD_MODE:-mmap}" "${extra[@]}"

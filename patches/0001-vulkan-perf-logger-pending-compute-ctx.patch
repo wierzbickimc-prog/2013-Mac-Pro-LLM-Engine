@@ -1,0 +1,14 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 50bc271..25dc871 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -16031,7 +16031,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         std::fill(ctx->query_nodes.begin(), ctx->query_nodes.end(), nullptr);
+         std::fill(ctx->query_node_idx.begin(), ctx->query_node_idx.end(), 0);
+ 
+-        GGML_ASSERT(ctx->compute_ctx.expired());
++        // tahiti: hybrid CPU/GPU splits can leave uploads pending in the compute
++        // context; reuse it so the first timestamp follows them.
+         compute_ctx = ggml_vk_get_compute_ctx(ctx);
+         ctx->query_idx = 0;
+         compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);

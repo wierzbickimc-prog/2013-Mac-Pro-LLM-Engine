@@ -135,3 +135,34 @@ Findings:
   rows.
 - MTP sidecars `mtp-Qwen3.6-35B-A3B-{Q4_0,Q8_0}.gguf` from
   ggml-org/Qwen3.6-35B-A3B-GGUF are downloaded and SHA-256 verified.
+
+## Step 1: end-to-end decode profile (static15, before root fixes)
+
+Raw data: `results/20261130_115252-step1-before`. 512-token prompt,
+128 decoded tokens, three repetitions, 9B service stopped.
+
+| Threads and placement | Prefill tok/s | Decode tok/s (median, range) |
+|---|---:|---:|
+| 8, unpinned | 64.1 | 12.19 (12.06–12.43) |
+| 8, `--cpu-mask 0xFFFE --cpu-strict 1` | 65.0 | **13.79** (13.64–13.86) |
+| 14, `--cpu-mask 0xFFFC --cpu-strict 1` | 64.8 | 12.51 (11.83–12.57) |
+
+Keeping threads off CPU 0 (ACPI storm) gives +13% decode. More threads
+lose in real decode even though the isolated matvec doubled.
+
+`GGML_VK_PERF_LOGGER` (patched build, `patches/0001`; upstream asserts on
+a pending compute context in hybrid splits) over 15 decode tokens:
+~1,500 GPU dispatches and ~25 GPU splits per token, ~40 ms of GPU time
+per token with timestamps inserted (decode slows to 133 ms/token while
+logging). Streaming the 2.1 GB of dense weights accounts for ~9 ms.
+
+| Op | ms/token | count/token | µs each |
+|---|---:|---:|---:|
+| TOPK_MOE (softmax + top-8 of 256) | 4.69 | 37.5 | 125 |
+| Q8_0 matvec 2048→8192 (DeltaNet qkv) | 4.23 | 37.5 | 113 |
+| ADD | 4.19 | 367 | 11.4 |
+| Output head Q8_0 2048→248320 | 2.88 | 1 | 2,875 |
+| Q8_0 matvec 2048→512 (shared expert) | 2.45 | 94 | 26 |
+
+TOPK_MOE at 125 µs per layer is a kernel target; the many 10–25 µs tiny
+ops point to dispatch cost and fusion. Full table: `summary.txt`.
