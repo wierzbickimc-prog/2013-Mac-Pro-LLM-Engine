@@ -260,3 +260,28 @@ from single-token decode, so this is consistent with numerical near-ties
 rather than an MTP bug, but it is not proof; a logit-level check is
 still open. Sampling with penalties and DeltaNet state rollback over
 long generations are untested.
+
+## Step 5 (first kernel): TOPK_MOE argmax via subgroup reductions
+
+Patch `patches/0002-vulkan-topk-moe-reduce.patch`, opt-in with
+`GGML_VK_TOPK_MOE_REDUCE=1`. The stock shader picks each of the 8
+experts with 6 rounds of `subgroupShuffleXor` on three values; GCN 1.0
+(GFX6) has no DPP or `ds_bpermute`, so arbitrary lane shuffles are slow.
+The patch uses `subgroupMax` / `subgroupMin` reductions with the same
+lowest-index tie-break. `test-backend-ops test -o TOPK_MOE` passes all
+694 cases against CPU for both variants.
+
+Raw data: `results/20261130_143633-step5-topk-moe`, same dev binary for
+both arms, static15, original Q4_K_M, 512-token prompt, 128 tokens,
+three repetitions, root fixes active.
+
+| | Stock | Reduce |
+|---|---:|---:|
+| TOPK_MOE per layer (perf logger) | 124 µs | 36.7 µs |
+| GPU time per token (perf logger) | 43.1 ms | 39.6 ms |
+| Decode tok/s (median, range) | 14.52 (14.37–14.77) | **15.32** (15.06–15.39) |
+| Prefill tok/s | 65.4 | 65.5 |
+
+Greedy outputs are identical on all three prompts. An earlier run of
+this batch (`...-INVALID-concurrent-download`) overlapped a model
+download and is excluded.

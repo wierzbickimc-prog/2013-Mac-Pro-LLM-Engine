@@ -21,6 +21,7 @@ case "$1" in
     cache=(--moe-cache-mib 2048 --moe-cache-cpu-share 0.95)
     ;;
   dual) ;;
+  full) placement=(--device Vulkan0,Vulkan1 --gpu-layers all --split-mode layer --tensor-split 1,1) ;;
   ub64) ubatch=64 ;;
   ub256) ubatch=256 ;;
   cache2-cpu) cache=(--moe-cache-mib 2048 --moe-cache-cpu-share 0.95) ;;
