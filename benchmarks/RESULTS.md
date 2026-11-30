@@ -98,3 +98,40 @@ Raw data and exact commands are under `results/` in the dated
 `qwen35-confirmation`, `qwen35-extended`, `qwen35-final`, and
 `vulkan-upload-batched` directories.
 See [benchmarks setup](README.md) for the pinned build and model hash.
+
+## Phase 0 microbenchmarks (step 1)
+
+Raw data: `results/20261130_105629-phase0-micro`. Tools:
+`benchmarks/mem-bw.c` and `benchmarks/matvec-probe.cpp`. The 9B service
+was idle but resident during these runs; all runs pinned off CPU 0.
+
+| Probe | Vulkan0 (PCI order 1,0) | Vulkan1 | CPU 8 thr | CPU 14 thr |
+|---|---:|---:|---:|---:|
+| Round trip: 8 KiB up, 1 op, 8 KiB down | 290 µs | 300 µs | 1.4 µs | 2.9 µs |
+| Chained tiny op (slope, 1→100 ops) | ~20 µs | ~21 µs | 0.4 µs | 0.4 µs |
+| Independent tiny op | ~14 µs | ~7 µs | — | — |
+| Q8_0 2048x8192 matvec x30 (535 MB) | 183 GB/s | 154 GB/s | 21.7 GB/s | 44.5 GB/s |
+
+Host memory (4 x 16 GB DDR3 RDIMM, four channels): 44–49 GB/s read with
+four or more threads, 11.9 GB/s single thread.
+
+Findings:
+
+- GPU weight streaming is near the 264 GB/s rating once dispatch cost is
+  removed (~230 GB/s). The cost per dependent GPU op is ~15–20 µs, and
+  GGML_VK_PERF_LOGGER timestamps put ~15 µs of that on the GPU itself.
+  A decode step with thousands of nodes would spend tens of ms here.
+- The core clock sat at 450 MHz for most of a dispatch-bound probe and
+  reached 850 MHz only part of the time (`hwmon freq1_input`). DPM is
+  `auto`/`balanced`; forcing `high` needs root.
+- CPU 0 carries an ACPI GPE 16 storm (21 runnable `kacpi_notify`
+  kworkers; ~9 GPE/s since boot). A thread pinned to CPU 0 got ~1.5% CPU.
+- CPU Q8_0 matvec doubles from 8 to 14 threads and reaches memory
+  bandwidth, so the earlier 12-thread result needs a retest pinned off
+  CPU 0.
+- The production 9B service runs with `RADV_DEBUG=syncshaders`, which
+  serializes every dispatch.
+- The Q4_K expert probe at 4 layers fits in L3 on the CPU; ignore its CPU
+  rows.
+- MTP sidecars `mtp-Qwen3.6-35B-A3B-{Q4_0,Q8_0}.gguf` from
+  ggml-org/Qwen3.6-35B-A3B-GGUF are downloaded and SHA-256 verified.
