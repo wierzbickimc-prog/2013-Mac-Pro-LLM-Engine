@@ -285,3 +285,54 @@ three repetitions, root fixes active.
 Greedy outputs are identical on all three prompts. An earlier run of
 this batch (`...-INVALID-concurrent-download`) overlapped a model
 download and is excluded.
+
+## Qwen3.5-9B MTP test (requested; production service untouched)
+
+Raw data: `results/20261130_145542-9b-mtp`; script
+`benchmarks/batch-9b-mtp.sh`. Launch flags mirror `mfg-local-model`
+(both GPUs, `--split-mode layer --tensor-split 1,1`, all layers on GPU,
+16,000 context, flash attention off) but use this project's build
+`3e23348` and a separate model copy. 512- and 1,536-token prompts, 128
+greedy tokens, three repetitions each, 8 threads, root fixes active.
+The service unit, its model file and `~/llama.cpp` were not changed; the
+service was restarted afterwards.
+
+Model files:
+
+- Production: unsloth/Qwen3.5-9B-GGUF `Qwen3.5-9B-Q4_K_M.gguf`
+  (SHA-256 `03b74727...b7e8`), 427 tensors, no MTP layer.
+- MTP: unsloth/Qwen3.5-9B-MTP-GGUF `Qwen3.5-9B-Q4_K_M.gguf`
+  (`e8dd9481...41fe`), stored as `models/9b/Qwen3.5-9B-MTP-Q4_K_M.gguf`.
+  No sidecar is published; the MTP layer is block 32 (15 tensors,
+  160 MiB, `nextn_predict_layers = 1`) inside a full model.
+- Compatibility: same base model (`Qwen/Qwen3.5-9B`), identical tokenizer
+  (248,320 tokens, same merges), different chat template revision. It is
+  a separate Unsloth imatrix quantization: 173 of 427 shared tensors
+  differ in bytes and some types differ (`attn_qkv`, `attn_v`,
+  `ssm_alpha/beta` F32). The clean MTP comparison is therefore the MTP
+  file with MTP off vs on.
+
+| Case | Decode tok/s 512 / 1536 | Prefill tok/s 512 / 1536 | Accepted |
+|---|---:|---:|---:|
+| Production file, service RADV env (`syncshaders,novm`, `aco,gpl`) | 17.11 / 16.93 | 185.6 / 226.6 | — |
+| Production file | 17.80 / 17.61 | 188.1 / 229.7 | — |
+| MTP file, MTP off | 18.31 / 18.07 | 186.1 / 228.1 | — |
+| MTP file, `draft-mtp`, depth 1 | 19.33 / 17.20 | 172.6 / 187.7 | 88% / 83% |
+| MTP file, `draft-mtp`, depth 2 | **21.11 / 19.23** | 171.5 / 187.0 | 87% / 81% |
+| MTP file, `draft-mtp`, depth 3 | 20.71 / 19.17 | 173.2 / 188.0 | 77% / 74% |
+| MTP file, `-md` same file, depth 2 | 15.38 / 14.13 | 147.8 / 157.9 | 87% / 81% |
+
+`draft-mtp` uses the embedded MTP layer without `-md`; passing the file
+again as `-md` loads a second copy and is slower. Decode ranges at
+depth 2: 20.48–23.00 and 18.66–20.78.
+
+Output: with MTP on, all greedy outputs at every depth match the same
+file with MTP off token for token. The production and MTP files differ
+from each other (first divergence at 53 on one 512-token prompt; 11, 36
+and 3 on the 1,536-token prompts), as expected for different quants.
+
+Summary: MTP depth 2 adds +15% (512) and +6% (1,536) decode over the
+same file without MTP, and +23% / +14% over the service as configured,
+but costs 8% / 18% prefill. Dropping `RADV_DEBUG=syncshaders` alone is
+worth ~4% decode with identical output. Any service change is for the
+user to decide.
