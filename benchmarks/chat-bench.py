@@ -14,6 +14,7 @@ import os
 import pathlib
 import socket
 import subprocess
+import threading
 import time
 import urllib.request
 
@@ -53,6 +54,22 @@ def main():
            "--ctx-size", str(a.context), "--no-webui", "--fit", "off", *flags]
     (a.out / "command.json").write_text(json.dumps(cmd, indent=1) + "\n")
     env = {k: v for k, v in os.environ.items() if not k.startswith("LLAMA_ARG_")}
+    cards = sorted(pathlib.Path("/sys/class/drm").glob("card[0-9]*/device/mem_info_vram_used"))
+    peak = {str(c.parent.resolve().name): 0 for c in cards}
+    stop = threading.Event()
+
+    def sample_vram():
+        while not stop.is_set():
+            for c in cards:
+                try:
+                    v = int(c.read_text())
+                except OSError:
+                    continue
+                k = str(c.parent.resolve().name)
+                peak[k] = max(peak[k], v)
+            time.sleep(0.2)
+
+    threading.Thread(target=sample_vram, daemon=True).start()
     with (a.out / "server.log").open("w") as log:
         proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -84,6 +101,8 @@ def main():
                         "reply_sha256": hashlib.sha256(text.encode()).hexdigest(),
                     }) + "\n")
         finally:
+            stop.set()
+            (a.out / "vram.json").write_text(json.dumps({k: round(v / 2**30, 3) for k, v in peak.items()}) + "\n")
             proc.terminate()
             try:
                 proc.wait(timeout=60)

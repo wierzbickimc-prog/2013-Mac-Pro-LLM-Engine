@@ -17,6 +17,11 @@ b15='2|5|7|10|12|14|16|18|22|24|27|29|31|34|36'
 b13='5|7|10|12|14|16|22|24|27|29|31|34|36'
 run() { python3 benchmarks/chat-bench.py --server "$server" --model "$model" --messages "$prompt" \
   --out "$series/$1" --private "$private" --max-tokens "${MAX_TOKENS:-4096}" --repetitions "${REPETITIONS:-2}" -- "${@:2}"; }
+if [[ -n ${ONLY_BASELINES:-} ]]; then
+  run nomtp-static15 "${common[@]}" --override-tensor "$(ot "$b15")" --spec-type none
+  run nomtp-static13 "${common[@]}" --override-tensor "$(ot "$b13")" --spec-type none
+  echo "$series"; exit 0
+fi
 run nomtp-static15 "${common[@]}" --override-tensor "$(ot "$b15")" --spec-type none
 run mtp2-gpu-static13 "${common[@]}" --override-tensor "$(ot "$b13")" --spec-type draft-mtp -md "$mtp" \
   --spec-draft-n-max 2 -devd Vulkan0 -ngld all --spec-draft-n-ubatch 512

@@ -459,3 +459,39 @@ binary, previous shaders via `LD_LIBRARY_PATH`. Adopted settings
 Greedy outputs now differ (first divergence at tokens 3–51): the fused
 add + RMS-norm partial sums reduce across 8 subgroups instead of 4, which
 changes rounding. A KLD check is pending before adoption.
+
+## Real-workload MTP check (Paul-AI RAG prompt, contents private)
+
+Requested via the user's MacBook session. The prompt is a Paul-AI
+retrieval-based chat prompt (system + user, 1,005 tokens) kept under
+`data/private/` (gitignored); replies are stored only there. Scripts:
+`benchmarks/batch-real-prompt-mtp.sh` and `benchmarks/chat-bench.py`
+(OpenAI chat endpoint, greedy, up to 4,096 reply tokens including
+thinking, two repetitions; records timings, draft counts, peak VRAM and
+reply SHA-256 only). Adopted settings: dev build, TOPK reduce, ubatch
+1024, 8 threads, 16,384-token context.
+
+Raw data: `results/20261130_164009-real-prompt-mtp` (baselines with VRAM)
+and `results/20261130_*-real-prompt-mtp` from the first run (MTP arms).
+
+| Case | Reply tokens | Decode tok/s | Prefill tok/s | Accepted | Peak VRAM GiB |
+|---|---:|---:|---:|---:|---:|
+| No MTP, 15 banks | 1,758 | 11.46 / 11.57 | 38 | — | 5.70 / 5.41 |
+| No MTP, 13 banks | 1,450 | 15.24 / 15.29 | 188 | — | 4.86 / 5.41 |
+| MTP depth 1, 13 banks | 1,629 | 16.08 / 16.03 | 171 | 89% | — |
+| MTP depth 2, 13 banks | 1,391 | **17.39 / 17.29** | 173 | 79% | — |
+
+Each case's two repetitions produced byte-identical replies. Replies
+differ between cases (placement and batched verification change
+near-tie greedy choices); all finished with `stop`.
+
+Findings:
+
+- On this real prompt MTP depth 2 gives +14% decode (17.3 vs 15.3) with
+  79% acceptance, between the 512-token (+20%) and 1,536-token (+3%)
+  fixture results. Prefill drops ~8%.
+- **15 banks is not safe at 16K context with ubatch 1024**: the first
+  card peaks at 5.70 of 6 GiB and throughput collapses (decode 11.5,
+  prefill 38), consistent with the driver spilling to system memory
+  without any log message. Use 13 banks for 16K contexts; the adopted
+  15-bank results above hold only at 4K context.

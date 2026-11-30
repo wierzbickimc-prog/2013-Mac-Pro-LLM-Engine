@@ -109,7 +109,8 @@ std::vector<double> time_graph(ggml_backend_t be, ggml_cgraph * graph, int iters
 }
 
 void bench_dense(ggml_backend_t be, int n_mats, std::mt19937 & rng) {
-    const int64_t k = 2048, m = 8192;
+    const int64_t k = getenv("PROBE_K") ? std::atoll(getenv("PROBE_K")) : 2048;
+    const int64_t m = getenv("PROBE_M") ? std::atoll(getenv("PROBE_M")) : 8192;
     auto wctx = make_ctx(n_mats + 2);
     std::vector<ggml_tensor *> w(n_mats);
     for (auto & t : w) {
@@ -135,7 +136,7 @@ void bench_dense(ggml_backend_t be, int n_mats, std::mt19937 & rng) {
     ggml_gallocr_alloc_graph(ga.get(), g);
     const double us = median(time_graph(be, g, 20));
     const double bytes = double(ggml_nbytes(w[0])) * n_mats;
-    std::cout << ggml_backend_name(be) << ",dense_q8_0_2048x8192," << n_mats << "," << bytes / 1e6 << "," << us
+    std::cout << ggml_backend_name(be) << ",dense_q8_0_" << k << "x" << m << "," << n_mats << "," << bytes / 1e6 << "," << us
               << "," << bytes / us / 1e3 << "\n";
 }
 
@@ -233,6 +234,10 @@ int main(int argc, char ** argv) {
         bench_handoff(be.get(), n);
     }
     bench_handoff(be.get(), 100, true);
+    if (getenv("PROBE_DENSE_ONLY")) {
+        bench_dense(be.get(), dense_mats, rng);
+        return 0;
+    }
     if (const char * loop = getenv("PROBE_LOOP_SECONDS")) {
         // repeat the 100-op chained graph, for sampling profilers
         const auto end = clock_type::now() + std::chrono::duration<double>(std::atof(loop));
