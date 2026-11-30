@@ -1,0 +1,100 @@
+# Mac Pro D700 engine results
+
+November 30, 2026. Same-model tests used the verified Qwen3.6-35B-A3B
+Q4_K_M GGUF, llama.cpp `3e23348`, Mesa RADV 25.2.8, one sequence,
+eight CPU threads, and a 4,096-token allocation. Each request generated
+32 tokens with greedy sampling and KV prefix reuse disabled. Timings
+begin after the model is loaded. Speculation was disabled.
+
+## 512-token screening
+
+| Configuration | Prefill tok/s | Decode tok/s | First token | Peak VRAM by PCI device |
+|---|---:|---:|---:|---:|
+| CPU only, mmap | 19.4 | 5.9 | 26.4 s | 0.01 / 0.58 GiB |
+| Two D700s, CPU experts, mmap | 23.3 | 10.3 | 22.0 s | 1.16 / 1.91 GiB |
+| Two D700s, CPU experts, RAM load | 51.7 | 9.9 | 9.9 s | 1.19 / 1.90 GiB |
+| One D700, CPU experts, RAM load | 54.8 | 10.9 | 9.3 s | 2.46 / 0.58 GiB |
+| Two D700s, 4 GiB dynamic expert cache, RAM load | 56.9 | 11.9 | 9.0 s | 3.19 / 3.90 GiB |
+| Two D700s, eight resident expert banks, RAM load | 58.5 | 11.9 | 8.7 s | 2.88 / 3.59 GiB |
+| Two D700s, 15 resident expert banks, RAM load | 64.7 | 13.7 | 7.9 s | 4.56 / 4.86 GiB |
+
+The 15-bank row is the median of two measurements. Other rows in this
+table are individual screening runs. Device order in the VRAM column
+is `0000:02:00.0`, then `0000:06:00.0`. It includes the display.
+
+## 1,536-token confirmation
+
+| Configuration | Prefill tok/s | Decode tok/s | First token | Trials |
+|---|---:|---:|---:|---:|
+| Two D700s, CPU experts, mmap | 23.6 | 10.6 | 65.2 s | 1 |
+| One D700, CPU experts, RAM load | 53.8 | 10.8 | 28.6 s | 2 |
+| Two D700s, 15 resident expert banks, RAM load | 63.0 | 13.6 | 24.4 s | 2 |
+
+The main prefill gain came from `--load-mode none`, which loads into
+allocated RAM. The 15-bank configuration uses a 128-token microbatch
+and puts eight entire routed-expert banks on the first D700 and seven
+on the second. All other routed expert banks remain in host memory.
+The placement uses the original quantized weights and router. The
+one-D700 configuration matched all 32 greedy tokens of the first trial
+at both prompt lengths against the two-D700 mmap baseline. The 15-bank
+configuration first differed at token 8 on the short prompt and token 4
+on the long prompt. A raw log-probability check reproduced the first
+seven tokens on the short prompt. At token 8, the mmap baseline's two
+leading candidates were separated by 0.046 log-probability units and
+the 15-bank configuration chose the baseline's runner-up. This
+spot check covers one position and one prompt.
+
+The 64-token microbatch reduced prefill on this model from 23.3 to
+15.0 tok/s with mmap and from 51.7 to 32.5 tok/s with the RAM load.
+A 32-token microbatch with the 4 GiB cache reached 12.4 tok/s decode
+but took 34.6 seconds to reach the first token on the short prompt.
+Twelve CPU threads gave 64.7 tok/s prefill and 13.0 tok/s decode with
+15 resident banks at 512 tokens, so the eight-thread case remains faster
+for decode.
+
+## 32,768-token allocation
+
+The following runs processed 4,096 input tokens and generated 64 tokens.
+
+| Resident expert banks | Prefill tok/s | Decode tok/s | Peak VRAM by PCI device |
+|---|---:|---:|---:|
+| 15 | 60.7 | 13.0 | 4.97 / 5.39 GiB |
+| 14 | 59.9 | 13.2 | 4.97 / 5.04 GiB |
+
+Dropping one bank from the display GPU brought both devices under the
+5.25 GiB target. Each row is one run. The measured prompt used 4,096
+tokens of the allocated context.
+
+## Vulkan upload asymmetry
+
+At 1.6875 MiB per copy, the pinned host allocation reached median
+6.45–7.38 GB/s to logical Vulkan0 and 2.73–3.19 GB/s to Vulkan1
+across the two device orders. Grouping up to eight pinned copies per
+synchronization raised Vulkan0 to 8.41–9.12 GB/s. Both cards delivered
+about 2.7–2.9 GB/s with individual pageable uploads. The fast path
+followed logical Vulkan0 when the physical cards were swapped.
+
+The current Vulkan backend allocates its pinned host buffer on device
+zero on this setup. Explicitly copying pageable weights into a staging
+slab before each timed upload yielded 2.69–2.70 GB/s at 1.6875 MiB per
+copy even with groups of eight. That is close to the pageable path on
+this host. The first patch candidate is direct pinned host backing on
+each expert bank's owning GPU, so prefill can submit batched DMA without
+copying the source bank into a staging slab on each use. The engine
+benefit still needs a same-model end-to-end check.
+
+## Reproduce
+
+```bash
+LOAD_MODE=none REPETITIONS=2 DECODE=32 WARMUP_DECODE=16 \
+  bash benchmarks/tahiti-pilot.sh static15 results/static15-reproduction
+
+LOAD_MODE=none CONTEXT=32768 PROMPTS=4096 REPETITIONS=1 DECODE=64 WARMUP_DECODE=16 \
+  bash benchmarks/tahiti-pilot.sh static14 results/static14-context32k
+```
+
+Raw data and exact commands are under `results/` in the dated
+`qwen35-placement`, `qwen35-tuning`, `qwen35-combined`,
+`qwen35-confirmation`, `qwen35-extended`, `qwen35-final`, and
+`vulkan-upload-batched` directories.
+See [benchmarks setup](README.md) for the pinned build and model hash.
