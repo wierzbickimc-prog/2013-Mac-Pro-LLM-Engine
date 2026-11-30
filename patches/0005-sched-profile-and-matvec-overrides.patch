@@ -1,0 +1,138 @@
+From d4356c5f0211af455a2507a39dff1f9451293179 Mon Sep 17 00:00:00 2001
+From: tahiti <tahiti@localhost>
+Date: Mon, 30 Nov 2026 17:11:46 -0500
+Subject: [PATCH] ggml: GGML_SCHED_PROFILE split timing; vulkan: matvec
+ workgroup env overrides
+
+---
+ ggml/src/ggml-backend.cpp            | 57 ++++++++++++++++++++++++++++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp |  9 +++++
+ 2 files changed, 66 insertions(+)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 9a12391..91277ca 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2280,16 +2280,56 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+     }
+ }
+ 
++// GGML_SCHED_PROFILE=N: synchronize after every split and print per-backend wall time per graph every N graphs
++struct ggml_sched_profile {
++    int every = 0;
++    int n_graphs = 0;
++    int64_t t_graph = 0;
++    int64_t t_copy[GGML_SCHED_MAX_BACKENDS] = {};
++    int64_t t_compute[GGML_SCHED_MAX_BACKENDS] = {};
++    int64_t n_splits[GGML_SCHED_MAX_BACKENDS] = {};
++};
++
++static ggml_sched_profile * ggml_sched_profile_get() {
++    static ggml_sched_profile prof;
++    static bool init = false;
++    if (!init) {
++        const char * env = getenv("GGML_SCHED_PROFILE");
++        prof.every = env ? atoi(env) : 0;
++        init = true;
++    }
++    return prof.every > 0 ? &prof : nullptr;
++}
++
++static void ggml_sched_profile_report(ggml_backend_sched_t sched, ggml_sched_profile * prof) {
++    if (++prof->n_graphs < prof->every) {
++        return;
++    }
++    const double n = prof->n_graphs;
++    fprintf(stderr, "sched_profile: %d graphs, wall %.3f ms/graph\n", prof->n_graphs, prof->t_graph / n / 1000.0);
++    for (int b = 0; b < sched->n_backends; b++) {
++        if (prof->n_splits[b] == 0) {
++            continue;
++        }
++        fprintf(stderr, "sched_profile:   %-10s splits %5.1f/graph  copy %7.3f ms  compute+sync %7.3f ms\n",
++            ggml_backend_name(sched->backends[b]), prof->n_splits[b] / n, prof->t_copy[b] / n / 1000.0, prof->t_compute[b] / n / 1000.0);
++    }
++    *prof = ggml_sched_profile{ prof->every };
++}
++
+ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
+     int prev_backend_id = -1;
++    ggml_sched_profile * prof = ggml_sched_profile_get();
++    const int64_t t_graph_start = prof ? ggml_time_us() : 0;
+ 
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
++        const int64_t t_split_start = prof ? ggml_time_us() : 0;
+ 
+         // ensure the previous split's async work has completed before we start
+         // this split, the allocator may have reused buffer regions across splits
+@@ -2324,11 +2364,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+ 
++        int64_t t_compute_start = 0;
++        if (prof) {
++            ggml_backend_synchronize(split_backend);
++            t_compute_start = ggml_time_us();
++            prof->t_copy[split_backend_id] += t_compute_start - t_split_start;
++        }
++
+         if (!sched->callback_eval) {
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+             }
++            if (prof) {
++                ggml_backend_synchronize(split_backend);
++                prof->t_compute[split_backend_id] += ggml_time_us() - t_compute_start;
++                prof->n_splits[split_backend_id]++;
++            }
+         } else {
+             // similar to ggml_backend_compare_graph_backend
+             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
+@@ -2371,6 +2423,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         prev_backend_id = split_backend_id;
+     }
+ 
++    if (prof) {
++        prof->t_graph += ggml_time_us() - t_graph_start;
++        ggml_sched_profile_report(sched, prof);
++    }
++
+     return GGML_STATUS_SUCCESS;
+ }
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 2e01ac3..405ed13 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3366,6 +3366,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         rm_stdq = 2;
+         rm_stdq_int = 2;
+     }
++    // GGML_VK_RM_STDQ / GGML_VK_RM_KQ: rows per workgroup for legacy and k-quant mul_mat_vec
++    if (const char * v = getenv("GGML_VK_RM_STDQ")) { rm_stdq = std::max(1, atoi(v)); }
++    if (const char * v = getenv("GGML_VK_RM_KQ")) { rm_kq = std::max(1, atoi(v)); }
+     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
+     // RDNA3/4 and NVIDIA except pre-Turing: use 4 rows for MUL_MAT_ID MMVQ.
+     auto const &rm_id = [&](uint32_t rows) {
+@@ -6451,6 +6454,12 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
+         }
+     }
+ 
++    // GGML_VK_DMMV_LARGE_M=N: use the large workgroup when m <= N and k >= 1024
++    static const char * large_m_env = getenv("GGML_VK_DMMV_LARGE_M");
++    if (large_m_env != nullptr && m <= std::strtoull(large_m_env, nullptr, 10) && k >= 1024) {
++        dmmv_wg = DMMV_WG_SIZE_LARGE;
++    }
++
+     if (b_type == GGML_TYPE_Q8_1) {
+         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+-- 
+2.43.0
+

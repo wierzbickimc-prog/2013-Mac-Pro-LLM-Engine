@@ -495,3 +495,40 @@ Findings:
   prefill 38), consistent with the driver spilling to system memory
   without any log message. Use 13 banks for 16K contexts; the adopted
   15-bank results above hold only at 4K context.
+
+KLD check of the elementwise patch (with TOPK reduce) against the step 2
+reference logits: mean KLD ~0, maximum 5.8e-5, same top token 100%,
+PPL ratio 1.0005 (`results/20261130_165549-step5-matvec/kld-*`). The
+greedy divergences above are near-tie flips. **Adopted.**
+
+### Matvec rows per workgroup (rejected)
+
+`GGML_VK_RM_STDQ` / `GGML_VK_RM_KQ` / `GGML_VK_DMMV_LARGE_M` (dev tree)
+override rows per workgroup and the large-workgroup choice. Under
+`GGML_VK_PERF_LOGGER`, `RM_STDQ=1` looked 9–12 µs faster on the small
+Q8_0 matvecs and `RM_KQ=2` 5% faster on the Q4_K expert matvec. End to
+end (`results/20261130_165549-step5-matvec`, 13 banks, identical greedy
+output) decode was 15.55 vs 15.77 (512) and 15.35 vs 15.85 (1536), and
+the scheduler profile below shows no change in GPU split time. The perf
+logger adds a timestamp and barrier around every op, so its per-op times
+are not reliable for latency tuning; use end-to-end and scheduler
+profile numbers.
+
+### Decode timeline (scheduler profile)
+
+`GGML_SCHED_PROFILE=N` (dev tree, `ggml-backend.cpp`) synchronizes after
+every split and prints wall time per backend every N graphs. Decode speed
+with profiling on: 15.76 tok/s (unprofiled 15.77), so the
+synchronization does not distort it. 13 banks, adopted settings,
+`results/20261130_170*-step5-sched-profile2`:
+
+| Per decode token | Splits | Input copies | Compute + sync |
+|---|---:|---:|---:|
+| Vulkan0 | 16 | 1.6 ms | 19.6 ms |
+| Vulkan1 | 13 | 1.5 ms | 20.4 ms |
+| CPU | 28 | 3.5 ms | 14.3 ms |
+| Total 61 ms | 57 | 6.6 ms | 54.3 ms |
+
+Everything runs strictly in sequence. The GPUs take ~40 ms per token,
+the CPU experts 14.3 ms (338 MB at ~24 GB/s), and moving 8 KiB
+activations between devices 6.6 ms (~100–120 µs per transfer).
