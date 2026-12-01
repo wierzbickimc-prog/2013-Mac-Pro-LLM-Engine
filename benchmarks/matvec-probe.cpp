@@ -140,12 +140,13 @@ void bench_dense(ggml_backend_t be, int n_mats, std::mt19937 & rng) {
               << "," << bytes / us / 1e3 << "\n";
 }
 
-void bench_experts(ggml_backend_t be, int n_layers, std::mt19937 & rng) {
-    const int64_t k = 2048, m = 512, n_exp = 256, n_used = 8;
+void bench_experts(ggml_backend_t be, int n_layers, std::mt19937 & rng, ggml_type type = GGML_TYPE_Q4_K,
+                   int64_t k = 2048, int64_t m = 512) {
+    const int64_t n_exp = 256, n_used = 8;
     auto wctx = make_ctx(2 * n_layers + 4);
     std::vector<ggml_tensor *> w(n_layers), ids(n_layers);
     for (int l = 0; l < n_layers; ++l) {
-        w[l] = ggml_new_tensor_3d(wctx.get(), GGML_TYPE_Q4_K, k, m, n_exp);
+        w[l] = ggml_new_tensor_3d(wctx.get(), type, k, m, n_exp);
         ids[l] = ggml_new_tensor_2d(wctx.get(), GGML_TYPE_I32, n_used, 1);
     }
     auto * x = ggml_new_tensor_3d(wctx.get(), GGML_TYPE_F32, k, 1, 1);
@@ -174,7 +175,7 @@ void bench_experts(ggml_backend_t be, int n_layers, std::mt19937 & rng) {
     ggml_gallocr_alloc_graph(ga.get(), g);
     const double us = median(time_graph(be, g, 20));
     const double bytes = double(ggml_nbytes(w[0])) / n_exp * n_used * n_layers;
-    std::cout << ggml_backend_name(be) << ",experts_q4_k_2048x512_top8," << n_layers << "," << bytes / 1e6 << ","
+    std::cout << ggml_backend_name(be) << ",experts_" << ggml_type_name(type) << "_" << k << "x" << m << "_top8," << n_layers << "," << bytes / 1e6 << ","
               << us << "," << bytes / us / 1e3 << "\n";
 }
 
@@ -234,6 +235,30 @@ int main(int argc, char ** argv) {
         bench_handoff(be.get(), n);
     }
     bench_handoff(be.get(), 100, true);
+    if (const char * types = getenv("PROBE_EXPERT_TYPES")) {
+        // comma separated type names, e.g. q4_0,q4_K; gate/up shape then down shape
+        std::string list(types);
+        for (size_t a = 0; a <= list.size();) {
+            size_t b = list.find(',', a);
+            b = b == std::string::npos ? list.size() : b;
+            const std::string name = list.substr(a, b - a);
+            a = b + 1;
+            int type = -1;
+            for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+                const char * tn = ggml_type_name((ggml_type) t);
+                if (tn && name == tn) {
+                    type = t;
+                }
+            }
+            if (type < 0) {
+                std::cerr << "unknown type " << name << "\n";
+                continue;
+            }
+            bench_experts(be.get(), expert_layers, rng, (ggml_type) type, 2048, 512);
+            bench_experts(be.get(), expert_layers, rng, (ggml_type) type, 512, 2048);
+        }
+        return 0;
+    }
     if (getenv("PROBE_DENSE_ONLY")) {
         bench_dense(be.get(), dense_mats, rng);
         return 0;
