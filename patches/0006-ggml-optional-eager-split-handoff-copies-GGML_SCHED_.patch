@@ -1,0 +1,123 @@
+From 22228c52d09e70b19980cfecce3c324dfeb3d2c2 Mon Sep 17 00:00:00 2001
+From: Michael Wierzbicki <wierzbickimc@gmail.com>
+Date: Mon, 30 Nov 2026 20:39:11 -0500
+Subject: [PATCH] ggml: optional eager split handoff copies
+ (GGML_SCHED_EAGER_COPY)
+
+Assisted-by: Claude Opus 5.5
+---
+ ggml/src/ggml-backend.cpp | 43 +++++++++++++++++++++++++++++++++------
+ 1 file changed, 37 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 91277ca..cd946b0 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2222,8 +2222,12 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+ // the inputs of the next split that are computed on the backend of this split before it, and copied to host memory,
+ // are copied before this split computes, so that the next split waits for these copies instead of this split
+ // e.g. a CPU split runs while a GPU split computes, if it reads only the results of the earlier splits
+-static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int split_id) {
+-    sched->n_prefetched = 0;
++// after_compute: also copy the inputs that this split computes, queued after the split so that the next split waits once
++static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int split_id, bool after_compute) {
++    if (!after_compute) {
++        sched->n_prefetched = 0;
++    }
++    const int n_before = sched->n_prefetched;
+     if (split_id + 1 >= sched->n_splits) {
+         return;
+     }
+@@ -2240,6 +2244,13 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+         if ((input->flags & GGML_TENSOR_FLAG_INPUT) || tensor_backend_id(input) != backend_id) {
+             continue;
+         }
++        bool done = false;
++        for (int k = 0; k < n_before && !done; k++) {
++            done = sched->prefetched[k] == input;
++        }
++        if (done || !sched->hv_tensor_requires_copy[hash_id(input)]) {
++            continue;
++        }
+         struct ggml_tensor * input_cpy = tensor_copy(input, next->backend_id, sched->cur_copy);
+         if (input_cpy->buffer == NULL || !ggml_backend_buffer_is_host(input_cpy->buffer)) {
+             continue;
+@@ -2253,7 +2264,7 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+ 
+         // not if this split computes or writes the input
+         bool written = false;
+-        for (int j = 0; j < split->graph.n_nodes && !written; j++) {
++        for (int j = 0; j < split->graph.n_nodes && !written && !after_compute; j++) {
+             const struct ggml_tensor * node = split->graph.nodes[j];
+             written = !ggml_is_view_op(node->op) && (node == base || node->view_src == base);
+         }
+@@ -2273,7 +2284,7 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+         sched->prefetched[sched->n_prefetched++] = input;
+     }
+ 
+-    if (sched->n_prefetched > 0) {
++    if (sched->n_prefetched > n_before) {
+         sched->prefetch_split      = split_id + 1;
+         sched->prefetch_backend_id = backend_id;
+         ggml_backend_event_record(sched->prefetch_events[backend_id], backend);
+@@ -2317,8 +2328,16 @@ static void ggml_sched_profile_report(ggml_backend_sched_t sched, ggml_sched_pro
+     *prof = ggml_sched_profile{ prof->every };
+ }
+ 
++// GGML_SCHED_EAGER_COPY bits: 1 = read back the results of a split for the next split right after it computes,
++// 2 = wait for async host uploads after the split computes instead of before
++static int ggml_sched_eager_copy() {
++    static const int v = getenv("GGML_SCHED_EAGER_COPY") ? atoi(getenv("GGML_SCHED_EAGER_COPY")) : 0;
++    return v;
++}
++
+ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
++    const int eager = ggml_sched_eager_copy();
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
+     int prev_backend_id = -1;
+@@ -2351,12 +2370,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+         // the host data of async copies can be overwritten by later splits or by the user after this function returns
+-        if (host_read_pending) {
++        if (host_read_pending && !(eager & 2)) {
+             ggml_backend_synchronize(split_backend);
++            host_read_pending = false;
+         }
+         // after the copies above, which may read host memory reused by the copies of the next split
+         // before the weights, whose copy callback may queue large uploads
+-        ggml_backend_sched_prefetch_inputs(sched, split_id);
++        ggml_backend_sched_prefetch_inputs(sched, split_id, false);
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             struct ggml_tensor * input = split->inputs[input_id];
+             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+@@ -2376,6 +2396,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+             }
++            if (eager & 1) {
++                ggml_backend_sched_prefetch_inputs(sched, split_id, true);
++            }
++            if (host_read_pending) {
++                ggml_backend_synchronize(split_backend);
++                host_read_pending = false;
++            }
+             if (prof) {
+                 ggml_backend_synchronize(split_backend);
+                 prof->t_compute[split_backend_id] += ggml_time_us() - t_compute_start;
+@@ -2415,6 +2442,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+ 
++        if (host_read_pending) {
++            ggml_backend_synchronize(split_backend);
++        }
++
+         // record the event of this split
+         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+-- 
+2.43.0
+

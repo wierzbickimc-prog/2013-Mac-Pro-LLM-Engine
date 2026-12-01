@@ -532,3 +532,32 @@ synchronization does not distort it. 13 banks, adopted settings,
 Everything runs strictly in sequence. The GPUs take ~40 ms per token,
 the CPU experts 14.3 ms (338 MB at ~24 GB/s), and moving 8 KiB
 activations between devices 6.6 ms (~100–120 µs per transfer).
+
+### Eager handoff copies (adopted, small gain)
+
+`GGML_SCHED_EAGER_COPY` (dev tree, `ggml-backend.cpp`). Bit 1 queues the
+readback of a GPU split's results for the next (CPU) split right after
+the split's compute, so the CPU waits once instead of waiting for the
+compute and then for a separate readback. Bit 2 waits for async host
+uploads after the split computes instead of before, so upload and
+compute share one wait. Both copies keep their barriers; greedy output
+is bit-identical (same token IDs and reply hash for 0 / 1 / 3).
+
+Interleaved in rotating order, 13 banks, 3 rounds x 3 repetitions
+(`results/20261130_203044-step5-eager-interleaved`):
+
+| `GGML_SCHED_EAGER_COPY` | Decode tok/s (medians per round) | Mean |
+|---|---|---:|
+| 0 | 15.79 / 15.68 / 15.66 | 15.71 |
+| 1 | 15.64 / 15.78 / 15.87 | 15.76 |
+| 3 | 15.82 / 16.01 / 16.05 | 15.96 |
+
++1.6%, about 1 ms per token, not the ~6 ms the profile's copy column
+suggested. With eager readback the CPU copy time drops from 3.5 to
+0.27 ms, but the wait moves into the GPU split: most of each handoff's
+cost is the GPU-done-to-host-wakeup latency, paid once per split
+whatever is queued behind it. An earlier sequential (non-interleaved)
+run (`results/20261130_202226-step5-eager`) showed a misleading 14.0
+for variant 0 in first position; compare handoff variants interleaved.
+The remaining handoff cost is removed only by overlapping devices
+(step 6) or by having fewer splits. **Adopted: `GGML_SCHED_EAGER_COPY=3`.**
