@@ -1,0 +1,5 @@
+blk\.(5|7|10|12|14|16|22|24|27|29|31|34|36)\.ffn_(gate|up|down)_exps\.weight=q4_k
+ffn_(gate|up|down)_exps\.weight=q3_k
+ffn_gate_inp(_shexp)?\.weight=f32
+(attn_qkv|attn_gate|ssm_out|attn_q|attn_k|attn_v|attn_output|ssm_alpha|ssm_beta)\.weight=q8_0
+ffn_(gate|up|down)_shexp\.weight=q8_0

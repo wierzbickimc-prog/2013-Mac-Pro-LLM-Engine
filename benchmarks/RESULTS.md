@@ -593,3 +593,25 @@ without it; a static placement (30-48%) is break-even or a loss. A
 per-request hot set also needs ~5 GiB re-uploaded per request (about
 1 s added to time to first token, or a background upload). The earlier
 10-20% estimate does not hold.
+
+### CPU-layer experts at Q3_K (rejected)
+
+`benchmarks/requant-cpu-experts.sh` with `configs/cpu-exps13-*.tensor-types`:
+the experts of the 27 CPU layers (13-bank placement) re-quantized from
+Q4_K to Q3_K (-24% bytes), GPU-layer experts and all other tensors
+unchanged. Interleaved, 3 rounds x 3 repetitions, adopted settings
+(`results/20261201_084323-cpu-q3k`):
+
+| Model | Decode tok/s (medians per round) | Mean KLD | Same top | PPL ratio |
+|---|---|---:|---:|---:|
+| Q4_K_M base | 14.33 / 14.65 / 14.74 | - | - | - |
+| gate+up+down Q3_K | 12.94 / 12.89 / 12.80 | 0.0335 | 92.4% | 1.025 |
+| gate+up Q3_K, down Q4_K | 12.32 / 12.30 / 12.88 | 0.0230 | 93.4% | 1.015 |
+
+Q3_K is 10-15% slower despite fewer bytes: on this AVX-only (no AVX2)
+CPU the Q3_K dot product costs more compute than the bandwidth it
+saves, so the CPU expert path is compute-bound (~24 GB/s effective), not
+bandwidth-bound. Quality also drops (requantized from Q4_K, no imatrix).
+Base decode in this run (14.6) is below the 15.96 of the eager-copy run;
+three ~20 GB models shared 64 GB of page cache. Next lever on the CPU
+side would be the Q4_K x Q8_K AVX kernel itself.
