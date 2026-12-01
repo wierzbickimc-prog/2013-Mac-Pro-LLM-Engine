@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# LLM mode: stop the desktop to free display-GPU VRAM; a text console on tty1 restores it with one key.
+#   llm-mode on       stop the desktop (closes every desktop app), show the LLM mode console
+#   llm-mode off      start the desktop again (login screen)
+#   llm-mode status
+# Installed as /usr/local/sbin/llm-mode (root-owned). SSH, Docker and user services keep running.
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+if [[ $EUID -ne 0 ]]; then
+  echo "llm-mode: run as root (sudo llm-mode ${1:-status})" >&2
+  exit 1
+fi
+
+case ${1:-status} in
+  on)
+    # the console unit conflicts with display-manager.service, so starting it stops the desktop
+    systemctl start --no-block llm-mode-console.service
+    ;;
+  off)
+    systemctl start --no-block display-manager.service
+    ;;
+  status)
+    if systemctl is-active --quiet llm-mode-console.service; then echo "llm mode: on"; else echo "llm mode: off"; fi
+    for c in /sys/class/drm/card[0-9]*/device/mem_info_vram_used; do
+      d=$(dirname "$c")
+      printf '  %s  VRAM used %5d / %5d MiB\n' "$(basename "$(readlink -f "$d")")" \
+        $(( $(cat "$c") / 1048576 )) $(( $(cat "$d/mem_info_vram_total") / 1048576 ))
+    done
+    ;;
+  *)
+    echo "usage: llm-mode on|off|status" >&2
+    exit 2
+    ;;
+esac

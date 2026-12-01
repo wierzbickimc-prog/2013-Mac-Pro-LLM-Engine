@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Desktop launcher: confirm, then enter LLM mode.
+zenity --question --title="LLM mode" --width=420 \
+  --text="Stop the desktop to free GPU memory?\n\nEvery open window closes and unsaved work is lost.\nSSH and the model services keep running.\n\nPress any key on the console to get the desktop back." \
+  --ok-label="Enter LLM mode" --cancel-label="Cancel" || exit 0
+if ! sudo -n /usr/local/sbin/llm-mode on; then
+  zenity --error --title="LLM mode" --text="Could not start LLM mode (is it installed? run: sudo tools/llm-mode/install.sh)"
+fi

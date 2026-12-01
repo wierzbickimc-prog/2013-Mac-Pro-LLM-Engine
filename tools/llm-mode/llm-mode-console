@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Full-screen text console shown on tty1 while LLM mode is on. Any key restores the desktop.
+# Installed as /usr/local/libexec/llm-mode-console; run by llm-mode-console.service as root.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+chvt 1 2>/dev/null || true
+setterm --blank 0 --powersave off 2>/dev/null || true
+
+while true; do
+  clear
+  echo
+  echo "   ==============================================="
+  echo "                     LLM MODE"
+  echo "   ==============================================="
+  echo
+  echo "   The desktop is stopped to free GPU memory."
+  echo
+  for c in /sys/class/drm/card[0-9]*/device/mem_info_vram_used; do
+    d=$(dirname "$c")
+    printf '   GPU %s   VRAM used %5d / %5d MiB\n' "$(basename "$(readlink -f "$d")")" \
+      $(( $(cat "$c") / 1048576 )) $(( $(cat "$d/mem_info_vram_total") / 1048576 ))
+  done
+  echo
+  echo "   Network (SSH):"
+  ip -4 -br addr 2>/dev/null | awk '$1 != "lo" && $1 !~ /^(docker|br-)/ {printf "     %-12s %s\n", $1, $3}'
+  echo
+  echo "   >>> Press any key to restore the desktop <<<"
+  echo
+  # refresh the numbers every 5 s until a key is pressed
+  if read -rsn1 -t 5; then
+    break
+  fi
+done
+
+clear
+echo
+echo "   Restoring the desktop..."
+systemctl start --no-block display-manager.service
+sleep 2
