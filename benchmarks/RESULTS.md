@@ -561,3 +561,35 @@ run (`results/20261130_202226-step5-eager`) showed a misleading 14.0
 for variant 0 in first position; compare handoff variants interleaved.
 The remaining handoff cost is removed only by overlapping devices
 (step 6) or by having fewer splits. **Adopted: `GGML_SCHED_EAGER_COPY=3`.**
+
+## Step 6: hot-expert placement, sizing
+
+`benchmarks/route-trace.cpp` records the 8 selected experts per layer and
+token (teacher-forced over text, which matches decode routing for that
+text); `benchmarks/route-stats.py` scores hot sets chosen on one trace
+against another. Traces of the private RAG prompt and its reply stay in
+`data/private/routes`; only aggregates are below. Budget: 3328 expert
+slots = the VRAM of the 13 adopted banks (5.48 GiB, 1.69 MiB per expert).
+Whole-layer banks serve exactly 32.5% of expert uses.
+
+| Hot set chosen from -> tested on | Coverage | CPU expert uses / token (of 320) |
+|---|---:|---:|
+| wikitext (8K tokens) -> real RAG reply | 47-48% | 169 |
+| wikitext -> public chat reply | 29-30% | 226 |
+| public chat reply -> real RAG reply | 54% | 148 |
+| real RAG prompt only (~1K tokens) -> its reply | 65% | 115 |
+| reply itself (in-sample upper bound) | 81% | 61 |
+
+Routing is broad (median layer uses ~114 of 256 experts effectively) and
+domain-dependent: a static hot set learned on other text serves 30-48%,
+about what whole-layer banks serve now. A hot set chosen from the
+request's own prompt serves ~65%.
+
+Time model at 66 us per CPU expert use (14.3 ms / 216): hybrid layers
+everywhere add ~24 handoffs (~2.4 ms) and GPU expert ops in 27 more
+layers, unless those overlap with the CPU. At 65% coverage the CPU saves
+~6.6 ms, so the net is ~+5-8% with full CPU/GPU overlap and around zero
+without it; a static placement (30-48%) is break-even or a loss. A
+per-request hot set also needs ~5 GiB re-uploaded per request (about
+1 s added to time to first token, or a background upload). The earlier
+10-20% estimate does not hold.
