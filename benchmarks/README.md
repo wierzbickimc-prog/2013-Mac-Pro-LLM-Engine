@@ -1,5 +1,8 @@
 # Tahiti engine benchmarks
 
+See the [executive summary and experiment overview](../README.md) and the
+[detailed benchmark results](RESULTS.md).
+
 The build uses upstream llama.cpp at commit
 `3e23348afe000eb584a1536f2ee07edb01b01a26` with native CPU instructions and
 Vulkan. The checkout and build live under this project. The system inference

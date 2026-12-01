@@ -4,3 +4,4 @@
 /upstream/
 __pycache__/
 /data/
+/*.log

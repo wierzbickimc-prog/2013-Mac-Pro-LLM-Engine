@@ -333,9 +333,47 @@ and 3 on the 1,536-token prompts), as expected for different quants.
 
 Summary: MTP depth 2 adds +15% (512) and +6% (1,536) decode over the
 same file without MTP, and +23% / +14% over the service as configured,
-but costs 8% / 18% prefill. Dropping `RADV_DEBUG=syncshaders` alone is
-worth ~4% decode with identical output. Any service change is for the
-user to decide.
+but costs 8% / 18% prefill. Omitting the service RADV environment
+improved decode by about 4% with identical output on these fixtures.
+That comparison changed `RADV_DEBUG` and `RADV_PERFTEST` together, so
+it does not isolate `syncshaders`.
+
+### 9B latency review and remaining checks
+
+Medians calculated from the same raw trials, three per prompt size.
+Wall time includes the 128 generated tokens. Peak VRAM is per case across
+both prompt sizes, listed in physical GPU order (display GPU second).
+All four cases ran on benchmark build `3e23348`. As of Dec 1, the
+serving binary reports `92e854ab8`; include that binary in the live
+configuration baseline.
+
+| Case | First token, 512 / 1,536 | Wall time, 512 / 1,536 | Peak VRAM GiB |
+|---|---:|---:|---:|
+| Production GGUF, service RADV environment | 2.76 / 6.78 s | 10.18 / 14.27 s | 2.61 / 4.12 |
+| Production GGUF, benchmark RADV environment | 2.72 / 6.69 s | 9.87 / 13.91 s | 2.61 / 4.13 |
+| MTP GGUF, MTP off | 2.75 / 6.74 s | 9.71 / 13.77 s | 2.62 / 4.13 |
+| MTP GGUF, depth 2 | 2.99 / 8.21 s | 8.98 / 14.82 s | 2.62 / 4.56 |
+
+With the same GGUF, depth 2 finished the 512-token fixture 0.73 s
+sooner and the 1,536-token fixture 1.05 s later. Its first token
+arrived later on both. At the observed 1,536-token prefill and decode
+rates, the estimated crossover is roughly 440 generated tokens. That
+estimate assumes constant rates and needs a longer-generation check.
+The display GPU stayed below 4.6 GiB out of 6 GiB with embedded MTP
+and the desktop active. These fixture runs do not measure the effect
+of LLM mode or establish headroom for a filled 16K context. The later
+[LLM mode MTP comparison](#llm-mode-with-mtp-on-9b-and-35b) adds a
+matched 15,000-token fixture.
+
+Keep the current service configuration pending representative chat
+measurements. Compare the current service configuration with the MTP
+GGUF at depths 0 and 2 on short structured requests and longer
+retrieval-based answers. Measure time to first visible token, total time,
+output correctness, draft acceptance and peak VRAM. Use the same model,
+binary, request and flags for paired desktop and LLM-mode runs. Include
+a longer prompt near the 16K budget if long inputs matter operationally.
+An isolated RADV test would retain the other service settings while
+removing only `syncshaders`.
 
 ## Step 3: huge pages for host expert weights (rejected)
 
@@ -694,3 +732,96 @@ the display GPU stays near 6 GiB even with 9 banks, so its context and
 compute buffers, not the banks, are the limit. Untested next steps for
 32K: a smaller ubatch, or a tensor split that moves layers to
 `02:00.0`, which had ~0.7 GiB spare at 9 banks.
+
+## LLM mode with MTP on 9B and 35B
+
+Run on 2026-12-01. Raw data and launch script are under
+`results/20261201_125719-llm-mode-mtp`. One greedy fixture per cell,
+512 or 15,000 input tokens and 256 output tokens. MTP off and depth 2
+used the same target model, fixture and target placement. All cases
+ran with the desktop off and both GPUs on high DPM.
+
+The 9B arms used the same embedded-MTP Q4_K_M GGUF with the study build,
+16,000-token context, 8 threads and microbatch 128. The 35B arms used
+the patched study build, 16,384-token context, 13 expert banks (6/7),
+8 threads pinned one per core and microbatch 1024. The 35B MTP arm
+used the Q4_0 sidecar on logical Vulkan0 with draft microbatch 512.
+
+| Model | Input tokens | MTP | Prefill tok/s | Decode tok/s | First token (s) | Total (s) | Draft acceptance |
+|---|---:|---|---:|---:|---:|---:|---:|
+| 9B | 512 | Off | 182.74 | 18.40 | 2.80 | 16.67 | — |
+| 9B | 512 | Depth 2 | 172.81 | 22.24 | 2.96 | 14.43 | 91.7% |
+| 9B | 15,000 | Off | 219.37 | 15.14 | 68.39 | 85.23 | — |
+| 9B | 15,000 | Depth 2 | 168.03 | 10.74 | 89.28 | 113.03 | 84.7% |
+| 35B | 512 | Off | 143.70 | 17.62 | 3.56 | 18.04 | — |
+| 35B | 512 | Depth 2 | 137.26 | 19.77 | 3.73 | 16.63 | 74.5% |
+| 35B | 15,000 | Off | 141.87 | 14.17 | 105.74 | 123.74 | — |
+| 35B | 15,000 | Depth 2 | 83.04 | 6.26 | 180.63 | 221.35 | 62.1% |
+
+The table shows peak VRAM across both prompt lengths in physical GPU order.
+
+| Model | MTP off | MTP depth 2 |
+|---|---:|---:|
+| 9B | 2.64 / 3.28 | 2.65 / 3.74 |
+| 35B | 4.86 / 5.59 | 5.96 / 5.96 |
+
+Depth 2 cut total time 13% on the 9B short fixture and 8% on the 35B
+short fixture. The first token came later in both cases. At 15,000
+input tokens, depth 2 raised total time 33% on 9B and 79% on 35B. The
+35B MTP arm approached the VRAM limit on both GPUs. The 9B output tokens
+matched for both prompt lengths. The 35B output first differed at tokens
+8 and 22 on the short and long fixtures, respectively. These synthetic
+timing runs do not evaluate answer quality or isolate the effect of
+switching the desktop off.
+
+Use MTP off for near-full 16K inputs on both models with these settings.
+Depth 2 remains a candidate for short inputs with longer answers.
+The desktop and the production 9B service were restored. The health
+endpoint responded and the production process had both render nodes open.
+
+## 35B MTP depth and VRAM residency
+
+Run on 2026-12-01 in LLM mode. Raw trials, launch flags, and memory
+samples are under `results/20261201_131455-35b-depth-memory`. The two
+11-bank runs are in its `11-bank` and `11-bank-depth1` subdirectories.
+Each condition ran once per synthetic prompt (512 and 15,000 input
+tokens), with a fixed 256 greedy output tokens and 16,384 context.
+
+The 13-bank target placement uses layers 5, 7, 10, 12, 14, 16 and
+22, 24, 27, 29, 31, 34, 36 (6/7 across the GPUs). The documented
+11-bank placement removes layers 16 and 36 (5/6). Both used the same
+patched target build, Q4_K_M target, Q4_0 draft sidecar on Vulkan0,
+pinned 8 threads, layer split 1:1, target batch 1024, and draft
+microbatch 512. The target microbatch and draft depth are listed below.
+
+| Banks | Target microbatch | Draft depth | Short decode tok/s | Short total (s) | Long first token (s) | Long decode tok/s | Long total (s) | Peak evicted VRAM (MiB, GPU 02 / 06) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 13 | 1024 | 1 | 19.25 | 16.99 | 181.87 | 5.66 | 226.93 | 1,520 / 900 |
+| 13 | 1024 | 2 | 19.99 | 16.51 | 181.11 | 6.28 | 221.75 | 1,520 / 900 |
+| 13 | 512 | 1 | 19.32 | 16.94 | 137.80 | 6.70 | 175.88 | 580 / 0 |
+| 13 | 512 | 2 | 19.84 | 16.60 | 137.86 | 8.10 | 169.33 | 580 / 0 |
+| 11 | 512 | 1 | 19.42 | 16.92 | 126.61 | 6.95 | 163.30 | 0 / 0 |
+| 11 | 512 | 2 | 21.46 | 15.65 | 126.68 | 8.24 | 157.64 | 0 / 0 |
+
+The script sampled device VRAM and GTT and the inference process's
+AMDGPU `amd-evicted-vram` counter at roughly 250 ms intervals. At 13
+banks and microbatch 1024, the first GPU's evicted VRAM rose from 580
+to 1,520 MiB as prompt processing passed 10,240 tokens. Global GTT on
+that GPU rose by about 940 MiB at the same time. The second GPU
+subsequently recorded up to 900 MiB evicted. Both draft depths showed
+the same pattern. At microbatch 512 the 13-bank runs held their initial
+580 MiB eviction with no mid-prompt increase. The 11-bank runs
+recorded zero evicted VRAM on either GPU throughout the samples.
+
+Depth 1 had higher draft acceptance in all matched pairs. At 11 banks
+its short and long acceptance was 81.4% and 86.8%, compared with
+76.6% and 74.5% at depth 2. Depth 2 finished sooner on both fixtures in
+all three depth comparisons. Within each matched depth pair the
+generated token IDs were identical.
+
+Among the tested MTP configurations, use 11 banks (5/6), target
+microbatch 512 and depth 2. For the 15,000-token fixture, the earlier
+13-bank run at microbatch 1024 with MTP off still finished sooner
+(123.74 s versus 157.64 s). These single-fixture results do not
+establish the best draft depth for other workloads. The desktop and
+9B production service were restored and verified on both GPUs.
