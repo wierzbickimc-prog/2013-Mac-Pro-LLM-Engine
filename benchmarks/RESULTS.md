@@ -615,3 +615,82 @@ bandwidth-bound. Quality also drops (requantized from Q4_K, no imatrix).
 Base decode in this run (14.6) is below the 15.96 of the eager-copy run;
 three ~20 GB models shared 64 GB of page cache. Next lever on the CPU
 side would be the Q4_K x Q8_K AVX kernel itself.
+
+## LLM mode: thread placement and expert banks vs context
+
+LLM mode (`tools/llm-mode`) stops the desktop so the display GPU
+(`0000:06:00.0`) gives up the desktop's VRAM and the CPU loses the
+desktop's background load. All runs below used the adopted settings
+(TOPK reduce, elementwise patch, `GGML_SCHED_EAGER_COPY=3`, ubatch
+1024, `--load-mode none`), root fixes active, no MTP, run over SSH with
+the 9B service stopped.
+
+Headless GPU access: without a desktop login the user had no access to
+`/dev/dri/renderD*` (logind grants it only to the active seat session),
+so llama.cpp saw no Vulkan device and the first attempt
+(`results/20261201_104955-llm-mode-threads`) failed. The 9B service also
+restarted on the CPU ("no usable GPU found"). Adding the user to the
+`render` and `video` groups and rebooting fixed both. This is a likely
+cause of the 9B service running on the CPU on 2026-11-17.
+Depending on open apps, LLM mode freed 0.4-1.1 GiB on the display GPU.
+
+The LLM mode console now also shows CPU busy %, RAM used and the CPU
+package and GPU temperatures, read from `/proc` and `/sys` on its
+existing 5 s refresh.
+
+### Thread placement (`results/20261201_111608-llm-mode-threads`)
+
+`benchmarks/batch-llm-mode-threads.sh`: 13 banks (6/7), 512-token
+prompt, 128 tokens, three rounds with the variant order rotated.
+
+| Threads | Round 1 | Round 2 | Round 3 | Median |
+|---|---:|---:|---:|---:|
+| 8 unpinned | 16.59 | 17.05 | 16.98 | 16.98 |
+| 8 pinned one per core (`--cpu-mask 0x5555`) | 17.32 | 17.47 | 17.41 | **17.41** |
+| 12 pinned (CPUs 2-13) | 16.52 | 16.70 | 16.83 | 16.70 |
+
+Pinned 8 won every round (+2.5%). Against 15.96 with the desktop
+running on 2026-11-30, LLM mode is worth roughly +6%; that comparison
+crosses days. Prefill was ~144 tok/s in all cases. In the probe sweep
+the Q4_K CPU experts ran at 31-44 GB/s with nothing competing, against
+10-38 GB/s with the desktop running.
+
+### Expert banks vs context, short prompts (`results/20261201_113748-banks-context`)
+
+`benchmarks/batch-banks-context.sh`: 512-token prompt, 64 tokens, one
+run per cell, 8 threads pinned. Banks split as layers 0-19 (PCI
+`02:00.0`) / 20-39 (PCI `06:00.0`, display); adding layer 18 raised
+`02:00.0` and layers 38-39 raised `06:00.0`, confirming the mapping.
+
+| Context | 13 (6/7) | 14 (7/7) | 15 (7/8) | 16 (7/9) |
+|---|---:|---:|---:|---:|
+| 4K | 17.65 | 17.51 | 17.68 | 17.96 |
+| 8K | 17.37 | 17.45 | 17.47 | 16.94 |
+| 16K | 15.90 | 16.01 | 17.16 | 17.49 |
+| 32K | 17.36 | 17.30 | 15.63 | 16.72 |
+
+A short prompt reserves the context but does not fill it, so this
+table overstates what fits (below).
+
+### Long prompts (`results/20261201_115232-banks-long`, `results/20261201_121731-banks-32k`)
+
+`benchmarks/batch-banks-long.sh` and `benchmarks/batch-banks-32k.sh`:
+15,000-token prompt at 16K and 31,000 at 32K, 128 tokens, one run each.
+The 32K runs at 15 and 16 banks were stopped early and replaced by 11
+and 9 banks.
+
+| Context | Banks | Decode | Prefill | First token | Peak VRAM GiB `02` / `06` |
+|---|---:|---:|---:|---:|---|
+| 16K | 13 | 14.34 | 142 | 105 s | 5.55 / 5.59 |
+| 16K | 15 | 9.99 | 116 | 129 s | 5.30 / 5.89 |
+| 16K | 16 | 14.07 | 98 | 153 s | 5.27 / 5.99 |
+| 32K | 13 | 11.41 | 48 | 645 s | 5.82 / 5.97 |
+| 32K | 11 | 6.60 | 57 | 544 s | 5.66 / 5.95 |
+| 32K | 9 | 11.27 | 70 | 441 s | 5.24 / 5.97 |
+
+Use 13 banks up to 16K. At 15-16 banks the display GPU reaches
+5.9-6.0 GiB once the context fills and prefill or decode drops. At 32K
+the display GPU stays near 6 GiB even with 9 banks, so its context and
+compute buffers, not the banks, are the limit. Untested next steps for
+32K: a smaller ubatch, or a tensor split that moves layers to
+`02:00.0`, which had ~0.7 GiB spare at 9 banks.
