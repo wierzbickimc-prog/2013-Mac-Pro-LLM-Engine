@@ -1,0 +1,12 @@
+[Unit]
+Description=Restart the Qwen4 model with the right GPU profile when LLM mode turns on or off
+After=mfg-local-model.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/qwen4-mode-watch
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

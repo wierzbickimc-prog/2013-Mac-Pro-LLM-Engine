@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Restart mfg-local-model when the Mac Pro switches between LLM mode and the desktop, so qwen4-serve
+# picks the matching bank profile. Only acts when the model service is running (benchmark windows stop
+# it on purpose) and waits until no request is in progress.
+set -uo pipefail
+state="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/qwen4-profile"
+interval=${QWEN4_WATCH_INTERVAL:-10}
+
+busy() {
+  curl -sf -m 3 http://127.0.0.1:8010/slots 2>/dev/null | grep -Eq '"is_processing": *true'
+}
+
+while sleep "$interval"; do
+  systemctl --user is-active --quiet mfg-local-model.service || continue
+  if systemctl is-active --quiet llm-mode-console.service; then want=llm; else want=desktop; fi
+  have=$(cat "$state" 2>/dev/null || echo unknown)
+  [[ $want == "$have" ]] && continue
+  if busy; then
+    echo "mode is now $want (model has $have profile); waiting for the current request to finish"
+    continue
+  fi
+  echo "mode changed: $have -> $want; restarting mfg-local-model"
+  systemctl --user restart mfg-local-model.service
+done

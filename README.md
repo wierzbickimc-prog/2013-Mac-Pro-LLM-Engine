@@ -43,6 +43,16 @@ The table uses paired LLM-mode runs with 256 generated tokens. The 35B arms abov
 
 With 11 banks and microbatch 512, depth 1 accepted more drafts, and depth 2 decoded faster on both prompts. The short run finished in **16.92 s at depth 1** and **15.65 s at depth 2**. The long run finished in **163.30 s** and **157.64 s**, respectively. Within each matched depth pair, generated tokens were identical. The earlier desktop-on 35B retrieval test reached about 17.3 decode tokens/s at depth 2 versus 15.3 with MTP off, with roughly 8% slower prefill.
 
+## Qwen4-35B-A3B in production
+
+Qwen4-35B-A3B replaced the Qwen3.5-9B service on December 4, 2026. It runs on b12977 with `patches/0007-qwen4-b12977-tahiti-dev.patch`.
+
+- **Expert banks:** the bank profile depends on the mode. LLM mode puts 6 banks on the display card. Desktop mode puts 3 there, so desktop apps cannot push the model into GTT.
+- **Context:** 20K, with flash attention on.
+- **MTP:** off.
+
+On a 15.7K-token prompt, the switch to flash attention at 20K doubled prefill to 131 tok/s and raised decode from 7.2 to 12.1 tok/s. Short prompts run at 154 tok/s prefill and 12.3 tok/s decode. See `deploy/qwen4/README.md` and the Qwen4 section of `benchmarks/RESULTS.md`.
+
 ## Reproduce and inspect
 
 - [Full experiments, hypotheses, timings, and quality checks](benchmarks/RESULTS.md)

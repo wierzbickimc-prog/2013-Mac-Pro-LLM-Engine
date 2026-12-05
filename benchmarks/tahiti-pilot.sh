@@ -48,7 +48,7 @@ python3 benchmarks/engine.py --server "${SERVER:-build/tahiti/bin/llama-server}"
   --model-sha256 "${MODEL_SHA256:-f4ffe03c9139e6a905a5d346f77d9fabdd179367c3280dfd005d1e75ca5ed8c8}" \
   --out "$output" --context "${CONTEXT:-4096}" --prompts "${prompts[@]}" --decode "${DECODE:-48}" \
   --warmup-decode "${WARMUP_DECODE:-24}" --repetitions "${REPETITIONS:-2}" -- \
-  "${placement[@]}" "${cache[@]}" --flash-attn off --spec-type "${SPEC_TYPE:-none}" \
+  "${placement[@]}" "${cache[@]}" --flash-attn "${FLASH_ATTN:-off}" --spec-type "${SPEC_TYPE:-none}" \
   --threads "$cpu_threads" --threads-batch "$cpu_threads" \
   --batch-size "${BATCH:-512}" --ubatch-size "${UBATCH:-$ubatch}" --cache-ram 0 --ctx-checkpoints 0 \
   --load-mode "${LOAD_MODE:-mmap}" "${extra[@]}"

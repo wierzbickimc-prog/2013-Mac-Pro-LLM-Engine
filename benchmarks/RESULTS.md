@@ -825,3 +825,54 @@ microbatch 512 and depth 2. For the 15,000-token fixture, the earlier
 (123.74 s versus 157.64 s). These single-fixture results do not
 establish the best draft depth for other workloads. The desktop and
 9B production service were restored and verified on both GPUs.
+
+## Qwen4-35B-A3B on the D700s (December 4–5, 2026)
+
+The study is still running, and its working notes are in `results/Q4-STATUS.md`. This section records the results so far and the production setup. The engine is b12977 (`1579b02`) plus `patches/0007-qwen4-b12977-tahiti-dev.patch`, which contains:
+
+- the ported Qwen3.6 patches 0001, 0002, 0004, 0005 and 0006
+- a Vulkan lightning indexer that needs no shaderFloat16 (264/264 test-backend-ops)
+- `mul_mat_vec_smallk.comp`, a single-column matvec for k ≤ 512: q8_0 8192x256 dropped from 38.5 to 24.9 µs, and 774/774 MUL_MAT n=1 tests pass
+- a SIGMOID → SCALE → DSV4_HC_POST fusion for the hyper-connection gate (169 fewer dispatches per token; greedy output unchanged)
+- PR #33682 for QSA K/V rows, which only takes effect with flash attention
+
+### Decode build-up (desktop on, 512-token prompt)
+
+| Step | Decode tok/s |
+|---|---:|
+| stock b12977 | 7.8 |
+| + no-fp16 lightning indexer | 8.5 |
+| + ported 3.6 patches | ~11.3 |
+| + LARGE_M=300, lazy off, sigmoid-gate fusion | ~11.7 |
+| + small-k matvec, LARGE_M=600 | ~11.85 |
+| b14 banks (desktop on / LLM mode) | 12.2 / 14.2 |
+
+### MTP: kept off
+
+Two causes made MTP slow on a real Paul AI prompt at 16K: 7.98 tok/s with MTP against 13.64 without.
+
+1. With the draft at 16K, the display card was oversubscribed. A draft n_ubatch of 128, combined with either `--cpu-moe-draft` or a main ubatch of 512, removed the GTT spill.
+2. Verifying 2 tokens took 1.64x the time of a single step: 114.0 against 69.4 ms. CPU expert time rose 2.6x (12.4 to 32.4 ms) because expert work grows with the number of distinct experts across the verified tokens.
+
+After the fix, depth 1 reached 12.63 tok/s (85% accepted). That is 7% slower than no MTP (13.50), with 25–35% slower prefill. A faster CPU kernel for 2 rows per expert cannot go below reading the union of experts, so the possible gain is about 8–10 ms per step.
+
+### Context size and flash attention (desktop mode, desktop bank profile)
+
+The prompts were built from Paul AI knowledge-base text (contents private). Generation was capped at 128 tokens. Results are in `results/20261205_085333-q4-ctx-test` and `results/20261205_094210-q4-ctx-test-fa20k`.
+
+| Setup | 4.9K prompt prefill / decode | 15.7K prompt prefill / decode / wall | 15.7K GTT spill | VRAM loaded (02 / 06) |
+|---|---|---|---:|---|
+| 16K, FA off, ub 1024 | 162 / 13.0 | 62 / 7.2 / 270 s | +1,024 MiB | 5,150 / 4,431 MiB |
+| 32K, FA off, ub 512 | 121 / 12.8 | 85 / 10.7 / 197 s | +565 MiB | 5,265 / 4,596 MiB |
+| 64K, FA on, ub 1024 | 153 / 12.4 | 131 / 11.8 / 131 s | 0 | 5,830 / 4,187 MiB |
+| **20K, FA on, ub 1024 (adopted)** | **154 / 12.3** | **131 / 12.1 / 131 s** | **0** | **5,198 / 3,452 MiB** |
+
+At 64K, a 35,284-token prompt ran at 113 tok/s prefill and 11.4 tok/s decode with no spill. That setup left only about 300 MiB free on `02:00.0`. Without flash attention, the KQ buffer (n_kv × ubatch × 16 heads × 4 B) is what spills near the end of the window. Flash attention costs about 5% on short prompts.
+
+### Bandwidth ceiling
+
+From the GGUF, one token reads 2.52 GiB of dense weights, mostly Q8_0 attention and output plus BF16 hyper-connection mixers. It also reads 0.53 GiB of routed experts (8 of 256 in each of 40 layers). In the desktop profile, 29 CPU layers read 0.41 GB from DDR3-1866, whose theoretical bandwidth is 59.7 GB/s, which takes 6.9 ms. The GPUs read 2.86 GB at 264 GB/s per card, which takes 10.8 ms because the layer split runs serially. The floor is therefore about 17.7 ms, or about 56 tok/s. At 13.0 tok/s, the model reaches 23% of that floor. The scheduler profile puts the CPU side at about 50% of its floor (12.4 against 6.2 ms with b14). The GPU side is at about 21% (52 against 11 ms), so most of the headroom is in GPU dispatch and small ops.
+
+### Production
+
+See `deploy/qwen4/`. The service uses mode-aware bank profiles, a 20K context, flash attention on and MTP off. A watcher restarts the model when LLM mode turns on or off.

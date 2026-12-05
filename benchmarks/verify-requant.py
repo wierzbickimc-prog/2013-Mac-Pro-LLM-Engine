@@ -11,12 +11,18 @@ import pathlib
 import re
 import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "upstream/llama.cpp/gguf-py"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "upstream/llama.cpp-q4/gguf-py"))
 from gguf import GGUFReader  # noqa: E402
 
-src, dst = (GGUFReader(p) for p in sys.argv[1:3])
-a = {t.name: t for t in src.tensors}
-b = {t.name: t for t in dst.tensors}
+
+def tensors(path):
+    """All tensors of a GGUF, following -0000N-of-0000M split siblings."""
+    m = re.match(r"(.*)-\d{5}-of-(\d{5})\.gguf$", path)
+    paths = [f"{m.group(1)}-{i:05d}-of-{m.group(2)}.gguf" for i in range(1, int(m.group(2)) + 1)] if m else [path]
+    return {t.name: t for p in paths for t in GGUFReader(p).tensors}
+
+
+a, b = (tensors(p) for p in sys.argv[1:3])
 ok = set(a) == set(b)
 if not ok:
     print("tensor sets differ:", sorted(set(a) ^ set(b))[:10])

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Start Qwen4-35B-A3B for Paul AI with the GPU expert-bank profile that fits the current Mac Pro mode.
+#   llm     - LLM mode (llm-mode-console.service active, desktop stopped): tuned b14 set, 6 banks on the
+#             display card (0000:06:00.0). 13.5 tok/s headless (results/20261204_145920-q4-real-arms).
+#   desktop - desktop running: 3 banks on the display card, leaving ~1.3 GiB more VRAM for Xorg,
+#             gnome-shell, VNC and GPU-drawn apps so they cannot evict the model into GTT.
+# Context 20K with flash attention (results/20261205_094210-q4-ctx-test-fa20k): 15.7K-token prompt
+# 131 tok/s prefill / 12.1 tok/s decode, no GTT spill (16K FA off: 62 / 7.2 and a 1 GiB spill).
+# QWEN4_PROFILE=llm|desktop overrides the detection. The chosen profile is written to
+# $XDG_RUNTIME_DIR/qwen4-profile for qwen4-mode-watch.
+set -euo pipefail
+
+profile=${QWEN4_PROFILE:-auto}
+if [[ $profile == auto ]]; then
+  if systemctl is-active --quiet llm-mode-console.service; then profile=llm; else profile=desktop; fi
+fi
+
+# Layers 0-19 sit on Vulkan0 (0000:02:00.0), layers 20-39 on Vulkan1 (0000:06:00.0, drives the display).
+case $profile in
+  llm)     banks='2|5|7|10|12|14|16|18|22|24|27|31|34|36' ;;
+  desktop) banks='2|5|7|10|12|14|16|18|22|27|34' ;;
+  *) echo "qwen4-serve: unknown profile '$profile'" >&2; exit 2 ;;
+esac
+
+echo "$profile" > "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/qwen4-profile"
+echo "qwen4-serve: $profile profile, GPU expert banks $banks"
+
+cd "$HOME/2013-Mac-Pro-LLM-Engine"
+exec "$HOME/.local/opt/llama-qwen4-prod/bin/llama-server" \
+  -m models/qwen4/Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf \
+  --alias qwen4-35b-a3b-q4k --host 127.0.0.1 --port 8010 --parallel 1 --ctx-size 20480 \
+  --no-webui --jinja --fit off --threads 8 --threads-batch 8 --cpu-mask 0x5555 --cpu-strict 1 \
+  --flash-attn on --load-mode none --lazy-mode off --cache-ram 0 --ctx-checkpoints 0 \
+  --device Vulkan0,Vulkan1 --gpu-layers all --split-mode layer --tensor-split 1,1 \
+  --override-tensor "blk\.(?!($banks)\.)[0-9]+\.ffn_(gate|up|gate_up|down)_exps=CPU" \
+  --batch-size 1024 --ubatch-size 1024 --spec-type none
